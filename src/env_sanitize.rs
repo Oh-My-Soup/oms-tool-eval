@@ -319,6 +319,11 @@ pub fn build_sanitized_env(
     map.insert("PYTHONUNBUFFERED".to_owned(), "1".to_owned());
     map.insert("PYTHONIOENCODING".to_owned(), "utf-8".to_owned());
     map.insert("PYTHONNOUSERSITE".to_owned(), "1".to_owned());
+    // Point OpenSSL at `/dev/null` on Unix so confined interpreters (notably Node.js linked
+    // against OpenSSL 3) do not abort during startup when OS confinement denies `/etc/ssl/openssl.cnf`
+    // with `EACCES`. Caller-provided `OPENSSL_CONF` values remain scrubbed via `is_code_loading_env_name`.
+    #[cfg(unix)]
+    map.insert("OPENSSL_CONF".to_owned(), "/dev/null".to_owned());
     map.insert("OMS_EVAL_WORKSPACE".to_owned(), workspace);
     map.insert(
         "OMS_EVAL_MAX_READ_BYTES".to_owned(),

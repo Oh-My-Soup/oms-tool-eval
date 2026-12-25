@@ -335,6 +335,7 @@ async fn python_kernel_scrubs_host_and_extra_secret_environment_variables() {
         "TMP",
         "TMPDIR",
     ];
+    let unix_baseline: &[&str] = if cfg!(unix) { &["OPENSSL_CONF"] } else { &[] };
     let macos_framework_vars: &[&str] = if cfg!(target_os = "macos") {
         &["__PYVENV_LAUNCHER__", "__CF_USER_TEXT_ENCODING", "LC_CTYPE"]
     } else {
@@ -343,10 +344,15 @@ async fn python_kernel_scrubs_host_and_extra_secret_environment_variables() {
     for key in env_obj.keys() {
         assert!(
             allowed_baseline.contains(&key.as_str())
+                || unix_baseline.contains(&key.as_str())
                 || macos_framework_vars.contains(&key.as_str()),
             "unexpected host env var `{key}` leaked into confined Python kernel"
         );
     }
+    #[cfg(unix)]
+    assert_eq!(env_obj.get("OPENSSL_CONF"), Some(&json!("/dev/null")));
+    #[cfg(not(unix))]
+    assert_eq!(env_obj.get("OPENSSL_CONF"), None);
 
     for forbidden in [
         "OPENAI_API_KEY",
@@ -1534,6 +1540,70 @@ async fn javascript_kernel_survives_unhandled_promise_rejection_and_preserves_st
     assert!(!follow_up.is_error(), "{follow_up:?}");
     assert_eq!(follow_up.kernel_id, seed.kernel_id);
     assert_eq!(follow_up.result, Some(json!(41)));
+
+    manager.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_kernel_pins_openssl_conf_to_dev_null_while_blocking_etc_ssl_under_confinement() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path()).with_extra_env(vec![(
+        "OPENSSL_CONF".to_owned(),
+        "/etc/ssl/openssl.cnf".to_owned(),
+    )]);
+    if !python_confined_available(&config) {
+        return;
+    }
+    let host_has_etc_openssl_cnf = std::path::Path::new("/etc/ssl/openssl.cnf").exists();
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(74),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                r#"
+import os
+conf_val = os.environ.get("OPENSSL_CONF")
+with open("/dev/null", "rb") as fh:
+    dev_null_empty = (fh.read() == b"")
+try:
+    open("/etc/ssl/openssl.cnf", "rb").close()
+    etc_ssl_status = "opened"
+except PermissionError:
+    etc_ssl_status = "permission_denied"
+except FileNotFoundError:
+    etc_ssl_status = "not_found"
+{"openssl_conf": conf_val, "dev_null_empty": dev_null_empty, "etc_ssl_status": etc_ssl_status}
+"#,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    assert!(
+        outcome
+            .scrubbed_env_keys
+            .iter()
+            .any(|key| key == "OPENSSL_CONF"),
+        "caller OPENSSL_CONF override must be recorded in scrubbed_env_keys: {:?}",
+        outcome.scrubbed_env_keys
+    );
+    let result = outcome.result.expect("json result");
+    assert_eq!(result["openssl_conf"], json!("/dev/null"));
+    assert_eq!(result["dev_null_empty"], json!(true));
+    if host_has_etc_openssl_cnf {
+        assert_eq!(
+            result["etc_ssl_status"],
+            json!("permission_denied"),
+            "OS confinement must still deny /etc/ssl/openssl.cnf while OPENSSL_CONF=/dev/null succeeds"
+        );
+    } else {
+        assert_ne!(result["etc_ssl_status"], json!("opened"));
+    }
 
     manager.shutdown_all().await;
 }

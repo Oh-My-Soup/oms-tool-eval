@@ -56,6 +56,10 @@ fn sanitized_env_scrubs_secret_names_values_loader_hooks_and_protected_vars() {
             "NODE_OPTIONS".to_owned(),
             "--require /tmp/pwn.js".to_owned(),
         ),
+        (
+            "OPENSSL_CONF".to_owned(),
+            "/tmp/evil-openssl.cnf".to_owned(),
+        ),
         ("HOME".to_owned(), "/real/user/home".to_owned()),
         ("PATH".to_owned(), "/evil/bin".to_owned()),
         ("OMS_EVAL_WORKSPACE".to_owned(), "/".to_owned()),
@@ -82,6 +86,17 @@ fn sanitized_env_scrubs_secret_names_values_loader_hooks_and_protected_vars() {
     assert_eq!(find("SAFE_APP_MODE"), Some("analysis"));
     assert_eq!(find("PYTHONDONTWRITEBYTECODE"), Some("1"));
     assert_eq!(find("PYTHONNOUSERSITE"), Some("1"));
+    #[cfg(unix)]
+    assert_eq!(find("OPENSSL_CONF"), Some("/dev/null"));
+    #[cfg(not(unix))]
+    assert_eq!(find("OPENSSL_CONF"), None);
+    assert!(
+        sanitized
+            .scrubbed_keys()
+            .iter()
+            .any(|key| key == "OPENSSL_CONF"),
+        "caller-supplied OPENSSL_CONF override must be scrubbed"
+    );
     assert_eq!(
         find("HOME"),
         Some(private_tmp.path().to_string_lossy().as_ref())
