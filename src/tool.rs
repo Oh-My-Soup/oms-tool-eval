@@ -124,12 +124,16 @@ impl EvalTool {
             Some(EvalLanguage::Expr) => {}
         }
 
+        let max_read_bytes = if language == Some(EvalLanguage::Expr) {
+            u64::try_from(self.manager.config().limits.max_read_file_bytes).ok()
+        } else {
+            None
+        };
         caps.push(CapabilitySpec::FsRead {
             root_handle: workspace.clone(),
             subpath: None,
             constraints: FsConstraints {
-                max_read_bytes: u64::try_from(self.manager.config().limits.max_read_file_bytes)
-                    .ok(),
+                max_read_bytes,
                 allow_list_dir: true,
                 allow_subdirectories: true,
                 allowed_extensions: Vec::new(),
@@ -311,9 +315,14 @@ fn describe_missing_capability(required: &CapabilitySpec) -> String {
                 "ProcessSpawn capability for [{handles}] (allow_network={allow_network}) was not granted"
             )
         }
-        CapabilitySpec::FsRead { root_handle, .. } => format!(
-            "FsRead capability covering full workspace '{}' was not granted or is too narrow",
-            root_handle.as_str()
+        CapabilitySpec::FsRead {
+            root_handle,
+            constraints,
+            ..
+        } => format!(
+            "FsRead capability covering full workspace '{}' (max_read_bytes={:?}) was not granted or is too narrow",
+            root_handle.as_str(),
+            constraints.max_read_bytes
         ),
         CapabilitySpec::FsWrite {
             root_handle,

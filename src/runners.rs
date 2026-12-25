@@ -225,8 +225,11 @@ def _run_kernel():
         drain_thread = threading.Thread(target=_drain_fd1, daemon=True)
         drain_thread.start()
 
-    sys.stdout = _ProxyStream(_get_stdout)
-    sys.stderr = _ProxyStream(_get_stderr)
+    def _attach_proxy_streams():
+        sys.stdout = _ProxyStream(_get_stdout)
+        sys.stderr = _ProxyStream(_get_stderr)
+
+    _attach_proxy_streams()
 
     out_lock = threading.Lock()
 
@@ -333,6 +336,7 @@ def _run_kernel():
 
         if req_type == "reset":
             user_ns = _fresh_namespace()
+            _attach_proxy_streams()
             execution_count = 0
             _emit({
                 "type": "done",
@@ -708,10 +712,13 @@ const VM_BOOTSTRAP = `(function(readFn, truncFn, outFn, errFn, workspacePath) {
     }, null);
     const bridgeTruncate = Object.setPrototypeOf((text, maxBytes) => {
       try {
-        const cap =
-          maxBytes === null || maxBytes === undefined
-            ? defaultMaxOutput
-            : Math.max(1, Math.floor(Number(maxBytes)) || defaultMaxOutput);
+        let cap = defaultMaxOutput;
+        if (maxBytes !== null && maxBytes !== undefined) {
+          const parsed = Number(maxBytes);
+          if (Number.isFinite(parsed)) {
+            cap = Math.max(1, Math.floor(parsed));
+          }
+        }
         return truncateUtf8(String(text), cap).text;
       } catch (_) {
         return "";
@@ -883,6 +890,9 @@ mod tests {
         assert!(JS_RUNNER_SCRIPT.contains("if (this.truncated) return;"));
         assert!(JS_RUNNER_SCRIPT.contains("if (cap <= noticeBytes) {\n    return { text: sliceUtf8Bytes(buf, cap).text, truncated: true };"));
         assert!(JS_RUNNER_SCRIPT.contains("Math.max(0, Math.trunc(limNum))"));
+        assert!(JS_RUNNER_SCRIPT.contains(
+            "if (Number.isFinite(parsed)) {\n            cap = Math.max(1, Math.floor(parsed));"
+        ));
     }
 
     #[test]
@@ -894,5 +904,8 @@ mod tests {
         assert!(PYTHON_RUNNER_SCRIPT.contains("if self._truncated:\n                return"));
         assert!(PYTHON_RUNNER_SCRIPT.contains("count = max(0, int(limit))"));
         assert!(PYTHON_RUNNER_SCRIPT.contains(r#""\n" + sentinel + " " + json.dumps"#));
+        assert!(PYTHON_RUNNER_SCRIPT.contains(
+            "if req_type == \"reset\":\n            user_ns = _fresh_namespace()\n            _attach_proxy_streams()"
+        ));
     }
 }

@@ -483,11 +483,16 @@ impl EvalKernelManager {
             return Ok(Arc::clone(existing));
         }
 
-        // First reclaim any idle slots whose kernel subprocess is already dead/empty so LRU
-        // eviction never kills an older live kernel while dead slots occupy capacity.
+        // First reclaim any unreferenced idle slots whose kernel subprocess is already dead/empty
+        // so LRU eviction never kills an older live kernel while dead slots occupy capacity.
+        // Requiring `Arc::strong_count(slot) == 1` prevents reclaiming a newly inserted slot before
+        // its creator acquires `slot.process.lock().await`.
         let dead_keys: Vec<EvalSessionKey> = slots
             .iter()
             .filter_map(|(slot_key, slot)| {
+                if Arc::strong_count(slot) != 1 {
+                    return None;
+                }
                 let guard = slot.process.try_lock().ok()?;
                 let is_dead = guard.as_ref().is_none_or(|process| !process.is_alive());
                 is_dead.then_some(*slot_key)
@@ -501,7 +506,10 @@ impl EvalKernelManager {
             let candidate_evict = slots
                 .iter()
                 .filter_map(|(slot_key, slot)| {
-                    // Only evict idle slots that are not actively locked by an in-flight call.
+                    // Only evict idle unreferenced slots with no in-flight caller holding the Arc.
+                    if Arc::strong_count(slot) != 1 {
+                        return None;
+                    }
                     slot.process
                         .try_lock()
                         .ok()
@@ -590,4 +598,107 @@ fn validate_workspace_dir(path: &Path) -> Result<PathBuf, EvalError> {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::EvalLimits;
+
+    #[test]
+    fn dead_slot_sweep_preserves_in_flight_empty_slot_until_caller_releases_arc() {
+        let workspace = tempfile::tempdir().unwrap();
+        let limits = EvalLimits {
+            max_active_kernels: 2,
+            ..EvalLimits::default()
+        };
+        let manager =
+            EvalKernelManager::new(EvalConfig::new(workspace.path()).with_limits(limits)).unwrap();
+
+        let key_first =
+            EvalSessionKey::new(SessionId::new(1), BranchId::initial(), EvalLanguage::Python);
+        let key_second =
+            EvalSessionKey::new(SessionId::new(2), BranchId::initial(), EvalLanguage::Python);
+        let key_third =
+            EvalSessionKey::new(SessionId::new(3), BranchId::initial(), EvalLanguage::Python);
+
+        // Hold `slot_first` without locking `slot_first.process` to exercise the pre-lock window.
+        let slot_first = manager.get_or_insert_slot(key_first).unwrap();
+        let slot_second = manager.get_or_insert_slot(key_second).unwrap();
+
+        {
+            let slots = lock_unpoisoned(&manager.external_slots);
+            let stored_first = slots
+                .get(&key_first)
+                .expect("in-flight slot must not be reclaimed while caller holds Arc");
+            assert!(Arc::ptr_eq(stored_first, &slot_first));
+            let stored_second = slots
+                .get(&key_second)
+                .expect("second in-flight slot must remain registered");
+            assert!(Arc::ptr_eq(stored_second, &slot_second));
+        }
+
+        // Once the first caller releases its Arc on an empty dead slot, a later sweep reclaims it
+        // while preserving the still-held second slot.
+        drop(slot_first);
+        let slot_third = manager.get_or_insert_slot(key_third).unwrap();
+        {
+            let slots = lock_unpoisoned(&manager.external_slots);
+            assert!(!slots.contains_key(&key_first));
+            assert!(
+                slots
+                    .get(&key_second)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &slot_second))
+            );
+            assert!(
+                slots
+                    .get(&key_third)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &slot_third))
+            );
+        }
+    }
+
+    #[test]
+    fn at_capacity_eviction_skips_in_flight_unlocked_slot_and_reports_busy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let limits = EvalLimits {
+            max_active_kernels: 1,
+            ..EvalLimits::default()
+        };
+        let manager =
+            EvalKernelManager::new(EvalConfig::new(workspace.path()).with_limits(limits)).unwrap();
+
+        let key_first = EvalSessionKey::new(
+            SessionId::new(10),
+            BranchId::initial(),
+            EvalLanguage::Python,
+        );
+        let key_second = EvalSessionKey::new(
+            SessionId::new(20),
+            BranchId::initial(),
+            EvalLanguage::Python,
+        );
+
+        // Hold `slot_first` without locking `process` while capacity is 1.
+        let slot_first = manager.get_or_insert_slot(key_first).unwrap();
+        let busy_err = manager.get_or_insert_slot(key_second);
+        assert!(matches!(
+            busy_err,
+            Err(EvalError::ResourceLimitExceeded { .. })
+        ));
+        assert!(
+            lock_unpoisoned(&manager.external_slots)
+                .get(&key_first)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &slot_first))
+        );
+
+        // After the first caller drops its handle, the empty slot can be reclaimed immediately.
+        drop(slot_first);
+        let slot_second = manager.get_or_insert_slot(key_second).unwrap();
+        assert!(
+            lock_unpoisoned(&manager.external_slots)
+                .get(&key_second)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &slot_second))
+        );
+    }
 }

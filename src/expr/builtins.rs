@@ -19,7 +19,7 @@ use crate::{
         },
         eval::{as_f64, checked_float, compare_values, int_to_f64, values_equal},
     },
-    output::{BoundedOutputBuffer, truncate_with_notice},
+    output::{BoundedOutputBuffer, format_truncated_with_notice},
     types::EvalLimits,
 };
 
@@ -786,11 +786,7 @@ fn builtin_oms_truncate(
     write_display_to_output_buffer(text_val, &mut probe, limits.expr_max_ast_depth);
     let (sampled, probe_truncated) = probe.into_parts();
     let clipped = if probe_truncated || sampled.len() > cap {
-        let mut padded = sampled;
-        if padded.len() <= cap {
-            padded.push(' ');
-        }
-        truncate_with_notice(&padded, cap).0
+        format_truncated_with_notice(&sampled, cap)
     } else {
         sampled
     };

@@ -13,10 +13,11 @@ use oms_sdk::{
     ToolExecutionContext,
 };
 use oms_tool_eval::{
-    EVAL_PYTHON_PROGRAM_HANDLE, EVAL_TOOL_ID, EvalConfig, EvalError, EvalExecutionStatus,
-    EvalKernelManager, EvalLanguage, EvalLimits, EvalRequest, EvalTool, MODULE_ID, MODULE_VERSION,
-    MissingInterpreterPolicy, PUBLISHER_ID, WORKSPACE_ROOT_HANDLE, WorkspaceAccessMode,
-    build_rpc_server, handshake_info, module_manifest_toml,
+    EVAL_NODE_PROGRAM_HANDLE, EVAL_PYTHON_PROGRAM_HANDLE, EVAL_TOOL_ID, EvalConfig, EvalError,
+    EvalExecutionStatus, EvalKernelManager, EvalLanguage, EvalLimits, EvalRequest, EvalTool,
+    MODULE_ID, MODULE_VERSION, MissingInterpreterPolicy, PUBLISHER_ID, TRUNCATION_NOTICE,
+    WORKSPACE_ROOT_HANDLE, WorkspaceAccessMode, build_rpc_server, handshake_info,
+    module_manifest_toml,
 };
 use oms_wire::WireLimits;
 use serde_json::json;
@@ -1130,4 +1131,197 @@ async fn eval_tool_enforces_fs_read_for_all_languages_and_non_amplification_for_
         matches!(narrowed_size_write, Err(SdkError::CapabilityDenied(_))),
         "max_write_bytes-narrowed FsWrite must not amplify to 16 MiB ReadWrite"
     );
+}
+
+#[tokio::test]
+async fn external_kernels_and_descriptor_require_unbounded_fs_read_while_expr_allows_bounded() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    let configured_limit = u64::try_from(config.limits.max_read_file_bytes).unwrap();
+    let tool = EvalTool::new(config).unwrap();
+
+    let root_handle = ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).unwrap();
+    let py_handle = ResourceHandleId::new(EVAL_PYTHON_PROGRAM_HANDLE).unwrap();
+    let node_handle = ResourceHandleId::new(EVAL_NODE_PROGRAM_HANDLE).unwrap();
+
+    // Tool descriptor must declare unbounded workspace FsRead (`max_read_bytes: None`).
+    let desc = tool.descriptor();
+    assert!(desc.required_capabilities.iter().any(|cap| matches!(
+        cap,
+        CapabilitySpec::FsRead {
+            root_handle: handle,
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                ..
+            },
+        } if handle == &root_handle
+    )));
+
+    // External Python and JavaScript invocations must request unbounded FsRead (`None`).
+    for lang in ["python", "javascript"] {
+        let caps = tool
+            .invocation_capabilities(&json!({"language": lang, "code": "1 + 1"}))
+            .unwrap();
+        assert!(
+            caps.iter().any(|cap| matches!(
+                cap,
+                CapabilitySpec::FsRead {
+                    constraints: FsConstraints {
+                        max_read_bytes: None,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "external language `{lang}` must request max_read_bytes: None"
+        );
+    }
+
+    // Pure-Rust `expr` enforces `max_read_file_bytes` inside `ConfinedRoot::read_file_bounded`,
+    // so its invocation capability requests `Some(configured_limit)` and accepts that exact cap.
+    let expr_caps = tool
+        .invocation_capabilities(&json!({"language": "expr", "code": "1 + 1"}))
+        .unwrap();
+    assert!(expr_caps.iter().any(|cap| matches!(
+        cap,
+        CapabilitySpec::FsRead {
+            constraints: FsConstraints {
+                max_read_bytes: Some(limit),
+                ..
+            },
+            ..
+        } if *limit == configured_limit
+    )));
+
+    // A host FsRead grant capped at `configured_limit` (or even `u64::MAX`) MUST be rejected for
+    // external Python and JavaScript kernels because OS confinement grants whole-workspace read
+    // access without a per-file byte limit.
+    for (idx, (lang, prog_handle, granted_cap)) in [
+        ("python", py_handle.clone(), configured_limit),
+        ("python", py_handle, u64::MAX),
+        ("javascript", node_handle.clone(), configured_limit),
+        ("javascript", node_handle, u64::MAX),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call_id = 200u64.saturating_add(u64::try_from(idx).unwrap_or(0));
+        let denied = tool
+            .execute(
+                make_invocation(
+                    1,
+                    1,
+                    call_id,
+                    json!({"language": lang, "code": "1 + 1"}),
+                    vec![
+                        CapabilitySpec::ProcessSpawn {
+                            allowed_program_handles: vec![prog_handle],
+                            allow_network: false,
+                        },
+                        CapabilitySpec::FsRead {
+                            root_handle: root_handle.clone(),
+                            subpath: None,
+                            constraints: FsConstraints {
+                                max_read_bytes: Some(granted_cap),
+                                allow_list_dir: true,
+                                allow_subdirectories: true,
+                                allowed_extensions: Vec::new(),
+                            },
+                        },
+                    ],
+                ),
+                make_tool_ctx(call_id),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SdkError::CapabilityDenied(_))),
+            "capped FsRead ({granted_cap}) must be denied for external `{lang}` kernel"
+        );
+    }
+
+    // The same `configured_limit` FsRead grant IS sufficient for pure-Rust `expr`.
+    let expr_ok = tool
+        .execute(
+            make_invocation(
+                1,
+                1,
+                210,
+                json!({"language": "expr", "code": "19 + 23"}),
+                vec![CapabilitySpec::FsRead {
+                    root_handle,
+                    subpath: None,
+                    constraints: FsConstraints {
+                        max_read_bytes: Some(configured_limit),
+                        allow_list_dir: true,
+                        allow_subdirectories: true,
+                        allowed_extensions: Vec::new(),
+                    },
+                }],
+            ),
+            make_tool_ctx(210),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expr_ok.details_json["result"], json!(42));
+}
+
+#[tokio::test]
+async fn expr_oms_truncate_preserves_multibyte_boundaries_without_trailing_space_and_emits_notice()
+{
+    let workspace = tempfile::tempdir().unwrap();
+    let manager = EvalKernelManager::new(EvalConfig::new(workspace.path())).unwrap();
+
+    let expected_thirty = format!("{}{TRUNCATION_NOTICE}", "a".repeat(7));
+    let expected_twenty_four = format!("a{TRUNCATION_NOTICE}");
+    let expected_emoji_only_notice = TRUNCATION_NOTICE.to_owned();
+
+    let cases = [
+        // 4-byte emoji straddling `cap + 1` when `cap <= TRUNCATION_NOTICE.len()`: must NOT pad space.
+        (r#"oms_truncate("ab🚀", 4)"#, "ab".to_owned()),
+        // 3-byte UTF-8 char straddling `cap + 1` below notice length.
+        (r#"oms_truncate("aaa€", 4)"#, "aaa".to_owned()),
+        // 4-byte emoji straddling `cap + 1` above notice length: must emit truncation notice.
+        (
+            r#"oms_truncate("a" * 28 + "🚀", 30)"#,
+            expected_thirty.clone(),
+        ),
+        // 3-byte UTF-8 char straddling `cap + 1` above notice length: must emit truncation notice.
+        (r#"oms_truncate("a" * 29 + "€", 30)"#, expected_thirty),
+        // Exact boundary `cap == TRUNCATION_NOTICE.len() + 1`.
+        (r#"oms_truncate("a" * 25, 24)"#, expected_twenty_four),
+        // Body cap smaller than leading 4-byte emoji still emits truncation notice cleanly.
+        (r#"oms_truncate("🚀" * 7, 25)"#, expected_emoji_only_notice),
+        // Non-positive caps clamp to 1 byte (without splitting multi-byte chars).
+        (r#"oms_truncate("hello", 0)"#, "h".to_owned()),
+        (r#"oms_truncate("hello", -5)"#, "h".to_owned()),
+        (r#"oms_truncate("🚀", 0)"#, String::new()),
+        // Exact-fit multi-byte text must remain completely untruncated.
+        (r#"oms_truncate("ab🚀", 6)"#, "ab🚀".to_owned()),
+        // Container display truncation with multi-byte element straddling `cap + 1`.
+        (r#"oms_truncate(["ab", "🚀"], 8)"#, r#"["ab",""#.to_owned()),
+    ];
+
+    for (code, expected) in cases {
+        let outcome = manager
+            .execute(
+                EvalRequest::new(
+                    SessionId::initial(),
+                    BranchId::initial(),
+                    EvalLanguage::Expr,
+                    code,
+                ),
+                CancelSignal::never(),
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.is_error(), "expr `{code}` failed: {outcome:?}");
+        assert_eq!(
+            outcome.result,
+            Some(json!(expected)),
+            "unexpected oms_truncate result for `{code}`"
+        );
+    }
 }

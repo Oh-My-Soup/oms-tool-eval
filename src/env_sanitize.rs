@@ -184,6 +184,7 @@ pub fn is_code_loading_env_name(name: &str) -> bool {
             | "PYTHONBREAKPOINT"
             | "PYTHONMALLOC"
             | "PYTHONDEVMODE"
+            | "__PYVENV_LAUNCHER__"
             | "NODE_OPTIONS"
             | "NODE_PATH"
             | "NODE_EXTRA_CA_CERTS"

@@ -116,16 +116,23 @@ pub fn truncate_with_notice(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_owned(), false);
     }
+    (format_truncated_with_notice(text, max_bytes), true)
+}
+
+/// Format an already-known-oversized UTF-8 prefix to fit within `max_bytes`, appending
+/// [`TRUNCATION_NOTICE`] when `max_bytes` is strictly greater than the notice length.
+pub(crate) fn format_truncated_with_notice(prefix_text: &str, max_bytes: usize) -> String {
     if max_bytes <= TRUNCATION_NOTICE.len() {
-        return truncate_utf8_bytes(text, max_bytes);
+        let cut = floor_char_boundary(prefix_text, max_bytes);
+        return prefix_text.get(..cut).unwrap_or_default().to_owned();
     }
     let body_cap = max_bytes.saturating_sub(TRUNCATION_NOTICE.len());
-    let cut = floor_char_boundary(text, body_cap);
-    let prefix = text.get(..cut).unwrap_or_default();
+    let cut = floor_char_boundary(prefix_text, body_cap);
+    let prefix = prefix_text.get(..cut).unwrap_or_default();
     let mut result = String::with_capacity(cut.saturating_add(TRUNCATION_NOTICE.len()));
     result.push_str(prefix);
     result.push_str(TRUNCATION_NOTICE);
-    (result, true)
+    result
 }
 
 /// Largest valid UTF-8 character boundary `<= max_bytes`.

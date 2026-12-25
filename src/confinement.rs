@@ -9,15 +9,17 @@
 //! - Bounded `rlimits` (`RLIMIT_CORE = 0`, `RLIMIT_NOFILE`, `RLIMIT_FSIZE`, `RLIMIT_CPU`, and
 //!   `RLIMIT_AS` for Python) plus sanitized allowlist-only environment variables (`R19`).
 
+mod interpreter;
+
 use std::{
     collections::BTreeSet,
     env, fs, io,
     path::{Path, PathBuf},
 };
 
+pub use interpreter::resolve_interpreter;
 use oms_confinement::{
-    ConfinementError, ConfinementPolicy, ResourceLimits, default_search_path,
-    probe_confinement_support,
+    ConfinementError, ConfinementPolicy, ResourceLimits, probe_confinement_support,
 };
 use oms_platform_user::{canonicalize, config_home, data_home, home_dir};
 use tempfile::TempDir;
@@ -99,61 +101,6 @@ pub fn probe_language_availability(
             reason: Some(format!("OS confinement unavailable: {error}")),
         },
     }
-}
-
-/// Discover and validate the host interpreter executable for `language`.
-pub fn resolve_interpreter(
-    config: &EvalConfig,
-    language: EvalLanguage,
-) -> Result<PathBuf, EvalError> {
-    let explicit = match language {
-        EvalLanguage::Python => config.python_interpreter.as_deref(),
-        EvalLanguage::JavaScript => config.javascript_interpreter.as_deref(),
-        EvalLanguage::Expr => {
-            return Err(EvalError::InvalidArgument(
-                "pure-Rust expr evaluator does not use an external interpreter".to_owned(),
-            ));
-        }
-    };
-
-    if let Some(explicit_path) = explicit {
-        return validate_executable(explicit_path, language);
-    }
-
-    let candidates: &[&str] = match language {
-        EvalLanguage::Python => {
-            if cfg!(windows) {
-                &["python3.exe", "python.exe"]
-            } else {
-                &["python3", "python"]
-            }
-        }
-        EvalLanguage::JavaScript => {
-            if cfg!(windows) {
-                &["node.exe"]
-            } else {
-                &["node"]
-            }
-        }
-        EvalLanguage::Expr => &[],
-    };
-
-    for dir in candidate_search_dirs() {
-        for binary_name in candidates {
-            let candidate = dir.join(binary_name);
-            if let Ok(canonical) = validate_executable(&candidate, language) {
-                return Ok(canonical);
-            }
-        }
-    }
-
-    Err(EvalError::InterpreterUnavailable {
-        language,
-        reason: format!(
-            "no executable {} interpreter found in safe system PATH directories",
-            language.as_str()
-        ),
-    })
 }
 
 /// Build a fail-closed [`ConfinementPolicy`] and staged runner script for an external kernel.
@@ -598,56 +545,6 @@ fn is_safe_runtime_prefix(candidate: &Path, protected: &ProtectedRoots) -> bool 
         return false;
     }
     true
-}
-
-fn candidate_search_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    // Prefer trusted system / Homebrew search paths first (preventing `~/.local/bin` shims from
-    // shadowing system interpreters), then fall back to remaining absolute host PATH directories
-    // so pyenv/nvm/nix/virtualenv installations still work when system binaries are absent.
-    for dir in env::split_paths(&default_search_path()) {
-        if dir.is_absolute() && seen.insert(dir.clone()) {
-            dirs.push(dir);
-        }
-    }
-    if let Some(host_path) = env::var_os("PATH") {
-        for dir in env::split_paths(&host_path) {
-            if dir.is_absolute() && seen.insert(dir.clone()) {
-                dirs.push(dir);
-            }
-        }
-    }
-    dirs
-}
-
-fn validate_executable(path: &Path, language: EvalLanguage) -> Result<PathBuf, EvalError> {
-    let canonical = canonicalize(path).map_err(|error| EvalError::InterpreterUnavailable {
-        language,
-        reason: format!("cannot resolve '{}': {error}", path.display()),
-    })?;
-    let meta = fs::metadata(&canonical).map_err(|error| EvalError::InterpreterUnavailable {
-        language,
-        reason: format!("cannot stat '{}': {error}", canonical.display()),
-    })?;
-    if !meta.is_file() {
-        return Err(EvalError::InterpreterUnavailable {
-            language,
-            reason: format!("'{}' is not a regular file", canonical.display()),
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return Err(EvalError::InterpreterUnavailable {
-                language,
-                reason: format!("'{}' is not executable", canonical.display()),
-            });
-        }
-    }
-    Ok(canonical)
 }
 
 fn create_private_temp_dir(prefix: &str) -> Result<TempDir, EvalError> {

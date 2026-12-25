@@ -2,14 +2,15 @@
 //! (including macOS Seatbelt `getcwd()` read-only workspace grant), cryptographic sentinel
 //! spoofing resistance, redacted `Debug` output, and UTF-8 bounded output truncation.
 
-use std::path::Path;
+use std::{fs, path::Path};
 
+use oms_platform_user::canonicalize;
 use oms_tool_eval::{
     BoundedOutputBuffer, CellId, CellNonce, ClassifiedLine, EvalConfig, EvalError, EvalLanguage,
     KernelOutboundFrame, NetworkAccessMode, SanitizedEnvSpec, SessionSentinel, TRUNCATION_NOTICE,
     WorkspaceAccessMode, build_confinement_policy, build_sanitized_env, classify_stdout_line,
-    is_code_loading_env_name, is_secret_env_name, looks_like_secret_value, truncate_utf8_bytes,
-    truncate_with_notice, validate_done_frame,
+    is_code_loading_env_name, is_secret_env_name, looks_like_secret_value, resolve_interpreter,
+    truncate_utf8_bytes, truncate_with_notice, validate_done_frame,
 };
 
 #[test]
@@ -118,6 +119,7 @@ fn sanitized_env_scrubs_secret_names_values_loader_hooks_and_protected_vars() {
     assert!(is_secret_env_name("MY_CUSTOM_TOKEN"));
     assert!(is_secret_env_name("stripe_secret"));
     assert!(is_code_loading_env_name("LD_LIBRARY_PATH"));
+    assert!(is_code_loading_env_name("__PYVENV_LAUNCHER__"));
     assert!(looks_like_secret_value("Bearer eyJhbGciOi..."));
     assert!(!looks_like_secret_value("https://example.com/public"));
 }
@@ -380,4 +382,104 @@ fn confinement_policy_never_exposes_etc_root_or_user_home_data_dirs() {
             assert!(!data_dir.starts_with(granted));
         }
     }
+}
+
+fn create_fake_executable(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+        fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn resolve_interpreter_unwraps_macos_framework_and_clt_launchers_to_python_app_binary() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let runner_dir = tempfile::tempdir().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+
+    // Simulate Homebrew/python.org `Frameworks/Python.framework/Versions/3.12/bin/python3.12`
+    // alongside `Resources/Python.app/Contents/MacOS/Python`.
+    let fw_root = root.path().join("Frameworks").join("Python.framework");
+    let ver_dir = fw_root.join("Versions").join("3.12");
+    let launcher = ver_dir.join("bin").join("python3.12");
+    let app_bin = ver_dir
+        .join("Resources")
+        .join("Python.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("Python");
+    create_fake_executable(&launcher);
+    create_fake_executable(&app_bin);
+
+    let canonical_app = canonicalize(&app_bin).unwrap();
+    let canonical_fw = canonicalize(&fw_root).unwrap();
+
+    // Direct framework launcher path unwraps to `Resources/Python.app/Contents/MacOS/Python`.
+    let resolved_direct = resolve_interpreter(
+        &EvalConfig::new(workspace.path()).with_python_interpreter(&launcher),
+        EvalLanguage::Python,
+    )
+    .unwrap();
+    assert_eq!(resolved_direct, canonical_app);
+
+    // Symlink in a Homebrew-like `bin/python3` pointing to the framework launcher also unwraps.
+    #[cfg(unix)]
+    {
+        let brew_bin = root.path().join("homebrew-bin");
+        fs::create_dir_all(&brew_bin).unwrap();
+        let symlink_path = brew_bin.join("python3");
+        std::os::unix::fs::symlink(&launcher, &symlink_path).unwrap();
+        let resolved_symlink = resolve_interpreter(
+            &EvalConfig::new(workspace.path()).with_python_interpreter(&symlink_path),
+            EvalLanguage::Python,
+        )
+        .unwrap();
+        assert_eq!(resolved_symlink, canonical_app);
+    }
+
+    // Confinement policy for the unwrapped Python.app binary grants the enclosing `.framework`.
+    let policy = build_confinement_policy(
+        &EvalConfig::new(workspace.path()),
+        EvalLanguage::Python,
+        &resolved_direct,
+        workspace.path(),
+        runner_dir.path(),
+        temp_dir.path(),
+        &[],
+    );
+    assert!(
+        policy.executable_paths.contains(&canonical_fw),
+        "enclosing Python.framework must be granted in executable_paths"
+    );
+
+    // Simulate Apple CommandLineTools `CommandLineTools/usr/bin/python3` launcher alongside
+    // `CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/...`.
+    let clt_root = root.path().join("CommandLineTools");
+    let clt_launcher = clt_root.join("usr").join("bin").join("python3");
+    let clt_app = clt_root
+        .join("Library")
+        .join("Frameworks")
+        .join("Python3.framework")
+        .join("Versions")
+        .join("3.9")
+        .join("Resources")
+        .join("Python.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("Python");
+    create_fake_executable(&clt_launcher);
+    create_fake_executable(&clt_app);
+
+    let resolved_clt = resolve_interpreter(
+        &EvalConfig::new(workspace.path()).with_python_interpreter(&clt_launcher),
+        EvalLanguage::Python,
+    )
+    .unwrap();
+    assert_eq!(resolved_clt, canonicalize(&clt_app).unwrap());
 }

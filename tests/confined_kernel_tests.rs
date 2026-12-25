@@ -335,9 +335,15 @@ async fn python_kernel_scrubs_host_and_extra_secret_environment_variables() {
         "TMP",
         "TMPDIR",
     ];
+    let macos_framework_vars: &[&str] = if cfg!(target_os = "macos") {
+        &["__PYVENV_LAUNCHER__", "__CF_USER_TEXT_ENCODING", "LC_CTYPE"]
+    } else {
+        &[]
+    };
     for key in env_obj.keys() {
         assert!(
-            allowed_baseline.contains(&key.as_str()),
+            allowed_baseline.contains(&key.as_str())
+                || macos_framework_vars.contains(&key.as_str()),
             "unexpected host env var `{key}` leaked into confined Python kernel"
         );
     }
@@ -1161,6 +1167,159 @@ async fn python_kernel_reclaims_dead_slot_before_evicting_older_live_kernel() {
     assert!(!session_one_check.is_error(), "{session_one_check:?}");
     assert_eq!(session_one_check.kernel_id, session_one_kernel_id);
     assert_eq!(session_one_check.result, Some(json!(777)));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_reset_restores_stdout_and_stderr_capture_after_stream_reassignment() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    // First cell reassigns both `sys.stdout` and `sys.stderr` to private StringIO buffers.
+    let detached = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import io, sys\nsys.stdout = io.StringIO()\nsys.stderr = io.StringIO()\nprint('hidden-stdout')\nsys.stderr.write('hidden-stderr\\n')\n'detached'",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!detached.is_error(), "{detached:?}");
+    assert_eq!(detached.stdout, "");
+    assert_eq!(detached.stderr, "");
+    assert_eq!(detached.result, Some(json!("detached")));
+
+    // Reset cell with `reset: true` must re-attach proxy streams on the same kernel process.
+    let restored = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import sys\nprint('stdout-restored')\nsys.stderr.write('stderr-restored\\n')\n'restored'",
+            )
+            .with_reset(true),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!restored.is_error(), "{restored:?}");
+    assert!(restored.restarted);
+    assert_eq!(restored.kernel_id, detached.kernel_id);
+    assert_eq!(restored.stdout, "stdout-restored\n");
+    assert_eq!(restored.stderr, "stderr-restored\n");
+    assert_eq!(restored.result, Some(json!("restored")));
+
+    // Subsequent cell continues capturing stdout and stderr cleanly after reset.
+    let follow_up = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import sys\nprint('still-captured')\nsys.stderr.write('still-err\\n')\n'ok'",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!follow_up.is_error(), "{follow_up:?}");
+    assert_eq!(follow_up.kernel_id, detached.kernel_id);
+    assert_eq!(follow_up.stdout, "still-captured\n");
+    assert_eq!(follow_up.stderr, "still-err\n");
+    assert_eq!(follow_up.result, Some(json!("ok")));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_oms_truncate_clamps_zero_and_negative_caps_to_one_byte() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                r#"{"zero": oms_truncate("abcdef", 0), "neg": oms_truncate("abcdef", -10), "emoji_zero": oms_truncate("🚀", 0), "exact": oms_truncate("ab🚀", 4)}"#,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    assert_eq!(
+        outcome.result,
+        Some(json!({
+            "zero": "a",
+            "neg": "a",
+            "emoji_zero": "",
+            "exact": "ab",
+        }))
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn javascript_kernel_oms_truncate_clamps_zero_and_negative_caps_to_one_byte() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !javascript_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::JavaScript,
+                r#"({
+                    zero: oms_truncate("abcdef", 0),
+                    neg: oms_truncate("abcdef", -10),
+                    frac: oms_truncate("abcdef", 0.5),
+                    emoji_zero: oms_truncate("🚀", 0),
+                    exact: oms_truncate("ab🚀", 4),
+                    nan_default: oms_truncate("abcdef", Number.NaN),
+                    inf_default: oms_truncate("abcdef", Infinity),
+                    omitted_default: oms_truncate("abcdef")
+                })"#,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    assert_eq!(
+        outcome.result,
+        Some(json!({
+            "zero": "a",
+            "neg": "a",
+            "frac": "a",
+            "emoji_zero": "",
+            "exact": "ab",
+            "nan_default": "abcdef",
+            "inf_default": "abcdef",
+            "omitted_default": "abcdef",
+        }))
+    );
 
     manager.shutdown_all().await;
 }
