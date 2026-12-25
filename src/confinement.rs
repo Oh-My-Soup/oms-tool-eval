@@ -19,7 +19,7 @@ use oms_confinement::{
     ConfinementError, ConfinementPolicy, ResourceLimits, default_search_path,
     probe_confinement_support,
 };
-use oms_platform_user::{canonicalize, home_dir};
+use oms_platform_user::{canonicalize, config_home, data_home, home_dir};
 use tempfile::TempDir;
 
 use crate::{
@@ -176,11 +176,12 @@ pub(crate) fn prepare_kernel_confinement(
         }
     };
 
-    let runner_path = stage_runner_script(runner_dir.path(), script_name, script_body)?;
+    let _staged_path = stage_runner_script(runner_dir.path(), script_name, script_body)?;
     let canonical_runner_dir = canonicalize(runner_dir.path()).map_err(|error| EvalError::Io {
         context: "canonicalizing staged runner directory",
         message: error.to_string(),
     })?;
+    let canonical_runner_path = canonical_runner_dir.join(script_name);
     let canonical_temp_dir =
         canonicalize(private_temp_dir.path()).map_err(|error| EvalError::Io {
             context: "canonicalizing private sandbox temp directory",
@@ -207,7 +208,7 @@ pub(crate) fn prepare_kernel_confinement(
         sanitized_env.entries(),
     );
 
-    let runner_arg = runner_path.to_string_lossy().into_owned();
+    let runner_arg = canonical_runner_path.to_string_lossy().into_owned();
     let args = match language {
         EvalLanguage::Python => vec!["-u".to_owned(), "-B".to_owned(), runner_arg],
         EvalLanguage::JavaScript => vec![
@@ -302,9 +303,161 @@ fn build_resource_limits(config: &EvalConfig, language: EvalLanguage) -> Resourc
     }
 }
 
+/// Sensitive host and user paths that MUST NEVER be exposed (nor have any ancestor exposed)
+/// to confined evaluation kernels (RFC-0001 §4.3, §5.2).
+struct ProtectedRoots {
+    home: Option<PathBuf>,
+    /// Directories that neither may be granted directly nor have any ancestor granted
+    /// (e.g. `$HOME`, `~/.local`, `data_home` (`~/.local/share`), `config_home`, `/etc`).
+    protected_ancestors: Vec<PathBuf>,
+    /// Sensitive subtrees whose descendants must never be granted (e.g. OMS Host Grant Store
+    /// `~/.local/share/oms`, SSH/GPG/cloud credentials, `/etc`).
+    forbidden_subtrees: Vec<PathBuf>,
+}
+
+impl ProtectedRoots {
+    fn from_host() -> Self {
+        let xdg_state = env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let xdg_cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let home = home_dir();
+        let data_dir = data_home();
+        let config_dir = config_home();
+        Self::build(
+            home.as_deref(),
+            data_dir.as_deref(),
+            config_dir.as_deref(),
+            xdg_state.as_deref(),
+            xdg_cache.as_deref(),
+        )
+    }
+
+    fn build(
+        home: Option<&Path>,
+        data_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+        state_dir: Option<&Path>,
+        cache_dir: Option<&Path>,
+    ) -> Self {
+        let canonical_home =
+            home.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        let mut protected_ancestors = Vec::new();
+        let mut forbidden_subtrees = Vec::new();
+
+        for sys_dir in [
+            "/etc",
+            "/private/etc",
+            "/var",
+            "/private/var",
+            "/tmp",
+            "/private/tmp",
+            "/root",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/home",
+            "/Users",
+        ] {
+            push_path_and_canonical(&mut protected_ancestors, Path::new(sys_dir));
+        }
+        for sys_forbidden in ["/etc", "/private/etc", "/root"] {
+            push_path_and_canonical(&mut forbidden_subtrees, Path::new(sys_forbidden));
+        }
+
+        for optional_dir in [
+            home,
+            canonical_home.as_deref(),
+            data_dir,
+            config_dir,
+            state_dir,
+            cache_dir,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_path_and_canonical(&mut protected_ancestors, optional_dir);
+        }
+
+        if let Some(dir) = data_dir {
+            push_path_and_canonical(&mut forbidden_subtrees, &dir.join("oms"));
+        }
+        if let Some(dir) = config_dir {
+            push_path_and_canonical(&mut forbidden_subtrees, &dir.join("oms"));
+        }
+
+        if let Some(ref resolved_home) = canonical_home {
+            for user_data_rel in [
+                ".local",
+                ".local/share",
+                ".local/state",
+                ".config",
+                ".cache",
+                ".var",
+                "Library",
+                "Library/Application Support",
+                "Library/Preferences",
+                "Library/Keychains",
+            ] {
+                push_path_and_canonical(
+                    &mut protected_ancestors,
+                    &resolved_home.join(user_data_rel),
+                );
+            }
+            for secret_rel in [
+                ".local/share/oms",
+                ".local/share/keyrings",
+                ".config/oms",
+                ".oms",
+                ".ssh",
+                ".gnupg",
+                ".aws",
+                ".kube",
+                ".docker",
+                "Library/Keychains",
+            ] {
+                push_path_and_canonical(&mut forbidden_subtrees, &resolved_home.join(secret_rel));
+            }
+        }
+
+        Self {
+            home: canonical_home,
+            protected_ancestors,
+            forbidden_subtrees,
+        }
+    }
+
+    fn is_under_home(&self, real_path: &Path) -> bool {
+        self.home
+            .as_deref()
+            .is_some_and(|home| real_path.starts_with(home))
+    }
+}
+
+fn push_path_and_canonical(target: &mut Vec<PathBuf>, path: &Path) {
+    if !target.iter().any(|existing| existing == path) {
+        target.push(path.to_path_buf());
+    }
+    if let Ok(real) = fs::canonicalize(path) {
+        if !target.iter().any(|existing| existing == &real) {
+            target.push(real);
+        }
+    }
+}
+
 /// Collect minimal read-only / executable runtime directories needed by Python/Node stdlibs
-/// without ever exposing `$HOME` or `/`!
+/// without ever exposing `/`, `/etc`, `$HOME`, `~/.local`, or OMS user data directories!
 fn interpreter_runtime_paths(interpreter: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let protected = ProtectedRoots::from_host();
+    interpreter_runtime_paths_with_roots(interpreter, &protected)
+}
+
+fn interpreter_runtime_paths_with_roots(
+    interpreter: &Path,
+    protected: &ProtectedRoots,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut read_only = BTreeSet::new();
     let mut executable = BTreeSet::new();
 
@@ -330,7 +483,7 @@ fn interpreter_runtime_paths(interpreter: &Path) -> (Vec<PathBuf>, Vec<PathBuf>)
     {
         for dir in [
             "/usr/share",
-            "/etc",
+            "/etc/localtime",
             "/var/db/timezone",
             "/System/Library/Frameworks",
             "/Library/Frameworks",
@@ -361,28 +514,37 @@ fn interpreter_runtime_paths(interpreter: &Path) -> (Vec<PathBuf>, Vec<PathBuf>)
     }
 
     // If the interpreter lives inside a dedicated prefix (e.g. `/usr/local`, `/opt/homebrew/...`,
-    // `/nix/store/...`, or a user virtualenv / pyenv / nvm prefix), grant its `lib` and `share`
-    // subdirectories read/exec access while strictly ensuring we never grant `/` or `$HOME`.
-    let real_home = home_dir().and_then(|dir| fs::canonicalize(dir).ok());
+    // `/nix/store/...`, or a dedicated virtualenv / pyenv / nvm prefix), grant only its safe
+    // runtime subdirectories while strictly refusing `/`, `/etc`, `$HOME`, `~/.local`, XDG data
+    // directories (including OMS's Host Grant Store), and user credential directories.
     if let Some(bin_dir) = interpreter.parent() {
         if let Some(prefix) = bin_dir.parent() {
-            if is_safe_runtime_prefix(prefix, real_home.as_deref()) {
-                for sub in ["lib", "lib64", "Frameworks"] {
-                    let candidate = prefix.join(sub);
-                    if candidate.is_dir() {
-                        if let Ok(real) = fs::canonicalize(&candidate) {
-                            if is_safe_runtime_prefix(&real, real_home.as_deref()) {
-                                executable.insert(real);
+            if let Ok(real_prefix) = fs::canonicalize(prefix) {
+                if is_safe_runtime_prefix(&real_prefix, protected) {
+                    for sub in ["lib", "lib64", "Frameworks"] {
+                        let candidate = real_prefix.join(sub);
+                        if candidate.is_dir() {
+                            if let Ok(real) = fs::canonicalize(&candidate) {
+                                if is_safe_runtime_prefix(&real, protected) {
+                                    executable.insert(real);
+                                }
                             }
                         }
                     }
-                }
-                for sub in ["share", "include", "pyvenv.cfg"] {
-                    let candidate = prefix.join(sub);
-                    if candidate.exists() {
-                        if let Ok(real) = fs::canonicalize(&candidate) {
-                            if is_safe_runtime_prefix(&real, real_home.as_deref()) {
-                                read_only.insert(real);
+                    // Never grant `<prefix>/share` for prefixes under `$HOME` because user-home
+                    // `share` trees hold application data, keyrings, and OMS stores.
+                    let ro_subdirs: &[&str] = if protected.is_under_home(&real_prefix) {
+                        &["include", "pyvenv.cfg"]
+                    } else {
+                        &["share", "include", "pyvenv.cfg"]
+                    };
+                    for sub in ro_subdirs {
+                        let candidate = real_prefix.join(sub);
+                        if candidate.exists() {
+                            if let Ok(real) = fs::canonicalize(&candidate) {
+                                if is_safe_runtime_prefix(&real, protected) {
+                                    read_only.insert(real);
+                                }
                             }
                         }
                     }
@@ -396,7 +558,7 @@ fn interpreter_runtime_paths(interpreter: &Path) -> (Vec<PathBuf>, Vec<PathBuf>)
         if ancestor
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("framework"))
-            && is_safe_runtime_prefix(ancestor, real_home.as_deref())
+            && is_safe_runtime_prefix(ancestor, protected)
         {
             if let Ok(real) = fs::canonicalize(ancestor) {
                 executable.insert(real);
@@ -410,7 +572,7 @@ fn interpreter_runtime_paths(interpreter: &Path) -> (Vec<PathBuf>, Vec<PathBuf>)
     )
 }
 
-fn is_safe_runtime_prefix(candidate: &Path, real_home: Option<&Path>) -> bool {
+fn is_safe_runtime_prefix(candidate: &Path, protected: &ProtectedRoots) -> bool {
     let Ok(real) = fs::canonicalize(candidate) else {
         return false;
     };
@@ -418,11 +580,22 @@ fn is_safe_runtime_prefix(candidate: &Path, real_home: Option<&Path>) -> bool {
         // Never grant filesystem root `/` or drive root.
         return false;
     }
-    if let Some(home) = real_home {
-        // Never grant the user's home directory or any ancestor of it (e.g. `/home`, `/Users`).
-        if home == real || home.starts_with(&real) {
-            return false;
-        }
+    // Never grant a protected directory or ANY ancestor of it (e.g. `~/.local` is an ancestor of
+    // `~/.local/share`, so granting `~/.local` or its children like `~/.local/share` is blocked).
+    if protected
+        .protected_ancestors
+        .iter()
+        .any(|guard| real == *guard || guard.starts_with(&real))
+    {
+        return false;
+    }
+    // Never grant anything inside OMS's own data/config directories or sensitive credential trees.
+    if protected
+        .forbidden_subtrees
+        .iter()
+        .any(|subtree| real.starts_with(subtree))
+    {
+        return false;
     }
     true
 }
@@ -431,18 +604,19 @@ fn candidate_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = BTreeSet::new();
 
-    // First consult absolute entries from host PATH (preserves pyenv/nvm/homebrew selection),
-    // then fall back to `oms_confinement::default_search_path()`.
+    // Prefer trusted system / Homebrew search paths first (preventing `~/.local/bin` shims from
+    // shadowing system interpreters), then fall back to remaining absolute host PATH directories
+    // so pyenv/nvm/nix/virtualenv installations still work when system binaries are absent.
+    for dir in env::split_paths(&default_search_path()) {
+        if dir.is_absolute() && seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    }
     if let Some(host_path) = env::var_os("PATH") {
         for dir in env::split_paths(&host_path) {
             if dir.is_absolute() && seen.insert(dir.clone()) {
                 dirs.push(dir);
             }
-        }
-    }
-    for dir in env::split_paths(&default_search_path()) {
-        if dir.is_absolute() && seen.insert(dir.clone()) {
-            dirs.push(dir);
         }
     }
     dirs
@@ -514,4 +688,117 @@ fn set_read_only_permissions(path: &Path) -> io::Result<()> {
     let mut perms = fs::metadata(path)?.permissions();
     perms.set_readonly(true);
     fs::set_permissions(path, perms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_local_interpreter_never_exposes_local_share_or_oms_grant_store() {
+        let fake_home = tempfile::tempdir().ok();
+        let Some(home_dir) = fake_home else {
+            return;
+        };
+        let local_bin = home_dir.path().join(".local").join("bin");
+        let local_lib = home_dir.path().join(".local").join("lib");
+        let local_share_oms = home_dir.path().join(".local").join("share").join("oms");
+        assert!(fs::create_dir_all(&local_bin).is_ok());
+        assert!(fs::create_dir_all(&local_lib).is_ok());
+        assert!(fs::create_dir_all(&local_share_oms).is_ok());
+        let fake_py = local_bin.join("python3");
+        assert!(fs::write(&fake_py, "#!/bin/sh\n").is_ok());
+        assert!(fs::write(local_share_oms.join("grants.sqlite"), "secret-grants").is_ok());
+
+        let data_dir = home_dir.path().join(".local").join("share");
+        let config_dir = home_dir.path().join(".config");
+        let protected = ProtectedRoots::build(
+            Some(home_dir.path()),
+            Some(&data_dir),
+            Some(&config_dir),
+            None,
+            None,
+        );
+
+        let (read_only, executable) = interpreter_runtime_paths_with_roots(&fake_py, &protected);
+        let canonical_home = fs::canonicalize(home_dir.path()).unwrap_or_default();
+        let canonical_local = canonical_home.join(".local");
+        let canonical_share = canonical_local.join("share");
+        let canonical_lib = canonical_local.join("lib");
+
+        for granted in read_only.iter().chain(executable.iter()) {
+            assert_ne!(granted, &canonical_home);
+            assert_ne!(granted, &canonical_local);
+            assert_ne!(granted, &canonical_share);
+            assert_ne!(granted, &canonical_lib);
+            assert!(!canonical_share.starts_with(granted));
+            assert!(!granted.starts_with(&canonical_share));
+            assert_ne!(granted, Path::new("/etc"));
+            assert_ne!(granted, Path::new("/private/etc"));
+        }
+    }
+
+    #[test]
+    fn dedicated_home_venv_grants_lib_without_exposing_share_or_home() {
+        let fake_home = tempfile::tempdir().ok();
+        let Some(home_dir) = fake_home else {
+            return;
+        };
+        let venv_prefix = home_dir.path().join(".pyenv").join("versions").join("3.12");
+        let venv_bin = venv_prefix.join("bin");
+        let venv_lib = venv_prefix.join("lib");
+        let venv_share = venv_prefix.join("share");
+        let venv_inc = venv_prefix.join("include");
+        assert!(fs::create_dir_all(&venv_bin).is_ok());
+        assert!(fs::create_dir_all(&venv_lib).is_ok());
+        assert!(fs::create_dir_all(&venv_share).is_ok());
+        assert!(fs::create_dir_all(&venv_inc).is_ok());
+        let fake_py = venv_bin.join("python3");
+        assert!(fs::write(&fake_py, "#!/bin/sh\n").is_ok());
+
+        let data_dir = home_dir.path().join(".local").join("share");
+        let protected =
+            ProtectedRoots::build(Some(home_dir.path()), Some(&data_dir), None, None, None);
+
+        let (read_only, executable) = interpreter_runtime_paths_with_roots(&fake_py, &protected);
+        let canonical_lib = fs::canonicalize(&venv_lib).unwrap_or_default();
+        let canonical_share = fs::canonicalize(&venv_share).unwrap_or_default();
+        let canonical_inc = fs::canonicalize(&venv_inc).unwrap_or_default();
+
+        assert!(executable.contains(&canonical_lib));
+        assert!(read_only.contains(&canonical_inc));
+        assert!(!read_only.contains(&canonical_share));
+        assert!(!executable.contains(&canonical_share));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_kernel_confinement_passes_canonical_runner_script_path() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let workspace = tempfile::tempdir().ok();
+        let Some(ws_dir) = workspace else {
+            return;
+        };
+        let fake_interp = ws_dir.path().join("fake-python");
+        assert!(fs::write(&fake_interp, "#!/bin/sh\n").is_ok());
+        assert!(fs::set_permissions(&fake_interp, Permissions::from_mode(0o755)).is_ok());
+
+        let canonical_ws = canonicalize(ws_dir.path()).unwrap_or_default();
+        let config = EvalConfig::new(&canonical_ws).with_python_interpreter(&fake_interp);
+        let prepared = prepare_kernel_confinement(&config, EvalLanguage::Python, &canonical_ws);
+        assert!(prepared.is_ok());
+        if let Ok(prep) = prepared {
+            let runner_arg = prep.args.last().map_or_default(PathBuf::from);
+            let canonical_runner = canonicalize(&runner_arg).unwrap_or_default();
+            assert_eq!(runner_arg, canonical_runner);
+            let runner_parent = runner_arg.parent().map(Path::to_path_buf);
+            assert!(
+                runner_parent
+                    .as_ref()
+                    .is_some_and(|dir| prep.policy.read_only_paths.contains(dir)),
+                "canonical runner directory must be explicitly granted in read_only_paths"
+            );
+        }
+    }
 }

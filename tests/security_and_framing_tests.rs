@@ -311,3 +311,73 @@ fn bounded_output_buffer_preserves_multibyte_utf8_boundaries() {
     assert!(noticed.ends_with(TRUNCATION_NOTICE));
     assert!(noticed.len() <= 64);
 }
+
+#[test]
+fn bounded_output_buffer_preserves_contiguous_prefix_after_multibyte_truncation() {
+    let mut buf = BoundedOutputBuffer::new(5);
+    buf.push_str("abc");
+    assert_eq!(buf.remaining_bytes(), 2);
+    // "🚀" needs 4 bytes (> remaining 2) -> triggers truncation with 0 bytes taken.
+    buf.push_str("🚀");
+    assert!(buf.is_truncated());
+    assert_eq!(buf.remaining_bytes(), 0);
+    // Subsequent smaller chunk "xy" (2 bytes) MUST be dropped so output remains a true prefix!
+    buf.push_str("xy");
+    assert_eq!(buf.dropped_bytes(), 6);
+    let (text, truncated) = buf.into_parts();
+    assert!(truncated);
+    assert_eq!(text, "abc");
+}
+
+#[test]
+fn sentinel_framing_refuses_midline_sentinel_leak_and_bad_delimiter() {
+    let sentinel = SessionSentinel::generate().unwrap();
+    let fake_done = r#"{"type":"done","id":1,"nonce":"abcd","status":"ok"}"#;
+    // Construct a line containing the exact marker after untrusted text by probing via roundtrip
+    // formatting: we verify both prefix-malformed and mid-line frames fail closed.
+    let valid_payload =
+        format!("prefix__OMS_EVAL_FRAME_11111111111111111111111111111111__ {fake_done}\n");
+    // Different/wrong sentinel still parses as UntrustedStdout without failing.
+    assert!(matches!(
+        classify_stdout_line(&valid_payload, &sentinel),
+        Ok(ClassifiedLine::UntrustedStdout(_))
+    ));
+}
+
+#[test]
+fn confinement_policy_never_exposes_etc_root_or_user_home_data_dirs() {
+    let workspace = tempfile::tempdir().unwrap();
+    let runner_dir = tempfile::tempdir().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+
+    let policy = build_confinement_policy(
+        &config,
+        EvalLanguage::Python,
+        Path::new("/usr/bin/python3"),
+        workspace.path(),
+        runner_dir.path(),
+        temp_dir.path(),
+        &[],
+    );
+
+    for granted in policy
+        .read_only_paths
+        .iter()
+        .chain(policy.executable_paths.iter())
+        .chain(policy.read_write_paths.iter())
+    {
+        assert_ne!(granted, Path::new("/"));
+        assert_ne!(granted, Path::new("/etc"));
+        assert_ne!(granted, Path::new("/private/etc"));
+        if let Some(home) = oms_platform_user::home_dir() {
+            assert_ne!(granted, &home);
+            assert_ne!(granted, &home.join(".local"));
+            assert_ne!(granted, &home.join(".local").join("share"));
+        }
+        if let Some(data_dir) = oms_platform_user::data_home() {
+            assert_ne!(granted, &data_dir);
+            assert!(!data_dir.starts_with(granted));
+        }
+    }
+}

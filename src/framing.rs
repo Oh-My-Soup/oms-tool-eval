@@ -149,19 +149,27 @@ pub enum ClassifiedLine {
 
 /// Parse one raw stdout line against `sentinel`.
 ///
-/// Any line without the exact `<sentinel> ` prefix is classified as
-/// [`ClassifiedLine::UntrustedStdout`]. If a line carries the exact session sentinel prefix yet
-/// contains invalid JSON, this fails closed with [`EvalError::KernelProtocolViolation`].
+/// Any line without `sentinel` is classified as [`ClassifiedLine::UntrustedStdout`]. If a line
+/// embeds `sentinel` mid-line or carries the session sentinel prefix with malformed framing/JSON,
+/// this fails closed with [`EvalError::KernelProtocolViolation`] so the cryptographic sentinel
+/// and cell nonce can never leak into captured user stdout.
 pub fn classify_stdout_line(
     line: &str,
     sentinel: &SessionSentinel,
 ) -> Result<ClassifiedLine, EvalError> {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let Some(rest) = trimmed.strip_prefix(sentinel.as_marker()) else {
+        if line.contains(sentinel.as_marker()) {
+            return Err(EvalError::KernelProtocolViolation {
+                reason: "session sentinel appeared inside untrusted stdout line".to_owned(),
+            });
+        }
         return Ok(ClassifiedLine::UntrustedStdout(line.to_owned()));
     };
     let Some(json_payload) = rest.strip_prefix(' ') else {
-        return Ok(ClassifiedLine::UntrustedStdout(line.to_owned()));
+        return Err(EvalError::KernelProtocolViolation {
+            reason: "malformed session sentinel frame delimiter".to_owned(),
+        });
     };
     let frame: KernelOutboundFrame =
         serde_json::from_str(json_payload).map_err(|error| EvalError::KernelProtocolViolation {
@@ -236,4 +244,37 @@ fn encode_hex(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_stdout_line_fails_closed_when_real_sentinel_appears_midline_or_malformed() {
+        let sentinel = SessionSentinel::generate().unwrap();
+        let marker = sentinel.as_marker();
+        let payload =
+            r#"{"type":"done","id":1,"nonce":"0123456789abcdef0123456789abcdef","status":"ok"}"#;
+
+        let midline = format!("unterminated-prefix{marker} {payload}\n");
+        let midline_err = classify_stdout_line(&midline, &sentinel).unwrap_err();
+        assert!(matches!(
+            midline_err,
+            EvalError::KernelProtocolViolation { .. }
+        ));
+        assert!(!midline_err.to_string().contains(marker));
+
+        let bad_delim = format!("{marker}{payload}\n");
+        let bad_delim_err = classify_stdout_line(&bad_delim, &sentinel).unwrap_err();
+        assert!(matches!(
+            bad_delim_err,
+            EvalError::KernelProtocolViolation { .. }
+        ));
+        assert!(!bad_delim_err.to_string().contains(marker));
+
+        let valid = format!("{marker} {payload}\n");
+        let parsed = classify_stdout_line(&valid, &sentinel).unwrap();
+        assert!(matches!(parsed, ClassifiedLine::Frame(_)));
+    }
 }

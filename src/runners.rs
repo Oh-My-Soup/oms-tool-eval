@@ -3,10 +3,14 @@
 //! Both runners:
 //! - Receive their per-session cryptographic sentinel exclusively through the private stdin
 //!   `init` message and hold it strictly inside a local closure (never in user globals or `env`).
-//! - Isolate user `stdout`/`stderr` away from the authenticated protocol channel so printed JSON
-//!   or spoofed markers cannot forge `done` frames.
+//! - Emit every authenticated protocol frame prefixed with a leading `\n` plus `<sentinel> ` so
+//!   even non-newline-terminated raw stdout writes never collide with or leak the control frame.
 //! - Provide workspace-confined prelude helpers: `oms_read`, `oms_json`, `oms_truncate`, and
 //!   `oms_workspace`.
+//! - Python additionally duplicates fd 0/fd 1 into private descriptors, redirects fd 0 to
+//!   `/dev/null`, and redirects fd 1 to an incrementally UTF-8-decoded capture pipe.
+//! - Node.js executes user code inside a null-prototype `vm.createContext(Object.create(null))`
+//!   realm with zero exposed host-realm objects/constructors and primitive-only bridge closures.
 
 /// Filename used when staging the Python persistent kernel runner.
 pub(crate) const PYTHON_RUNNER_FILENAME: &str = "oms_eval_runner.py";
@@ -17,25 +21,28 @@ pub(crate) const JS_RUNNER_FILENAME: &str = "oms_eval_runner.cjs";
 /// Self-contained Python 3.9+ persistent eval kernel runner (stdlib-only).
 pub(crate) const PYTHON_RUNNER_SCRIPT: &str = r#"import ast
 import builtins
+import codecs
 import io
 import json
 import os
 import stat
 import sys
 import threading
+import time
 import traceback
 
 
 def _truncate_utf8(text, max_bytes):
+    cap = max(0, int(max_bytes))
     raw = text.encode("utf-8", errors="replace")
-    if len(raw) <= max_bytes:
+    if len(raw) <= cap:
         return text, False
     notice = "\n... [output truncated]"
     notice_bytes = notice.encode("utf-8")
-    if max_bytes <= len(notice_bytes):
-        clipped = raw[:max_bytes].decode("utf-8", errors="ignore")
+    if cap <= len(notice_bytes):
+        clipped = raw[:cap].decode("utf-8", errors="ignore")
         return clipped, True
-    body_cap = max_bytes - len(notice_bytes)
+    body_cap = cap - len(notice_bytes)
     clipped = raw[:body_cap].decode("utf-8", errors="ignore")
     return clipped + notice, True
 
@@ -51,8 +58,10 @@ class _BoundedBuffer:
     def append(self, text):
         if not text:
             return
-        raw = text.encode("utf-8", errors="replace")
         with self._lock:
+            if self._truncated:
+                return
+            raw = text.encode("utf-8", errors="replace")
             rem = self._max_bytes - self._used
             if rem <= 0:
                 self._truncated = True
@@ -62,8 +71,9 @@ class _BoundedBuffer:
                 self._used += len(raw)
                 return
             clipped = raw[:rem].decode("utf-8", errors="ignore")
-            self._chunks.append(clipped)
-            self._used += len(clipped.encode("utf-8"))
+            if clipped:
+                self._chunks.append(clipped)
+                self._used += len(clipped.encode("utf-8"))
             self._truncated = True
 
     def result(self):
@@ -131,9 +141,14 @@ def _run_kernel():
     active_lock = threading.Lock()
     active_stdout = [None]
     active_stderr = [None]
-    sync_lock = threading.Lock()
-    sync_token = [None]
-    sync_event = threading.Event()
+
+    # Per-session sync tag completely independent of `sentinel` and per-cell `nonce`.
+    # `_drain_fd1` unconditionally strips every marker carrying this prefix, so even a slow
+    # drain can never leak a sync marker into the next cell's stdout.
+    sync_secret = os.urandom(16).hex()
+    sync_prefix = f"\x00OMS_SYNC_{sync_secret}_".encode("ascii")
+    sync_cond = threading.Condition()
+    sync_completed_id = [0]
 
     def _get_stdout():
         with active_lock:
@@ -145,41 +160,67 @@ def _run_kernel():
 
     if capture_read_fd is not None:
         def _drain_fd1():
-            pending = ""
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            pending = bytearray()
+            prefix_len = len(sync_prefix)
+
+            def _emit_decoded(data_bytes, final=False):
+                if data_bytes or final:
+                    decoded = decoder.decode(bytes(data_bytes), final=final)
+                    if decoded:
+                        buf = _get_stdout()
+                        if buf is not None:
+                            buf.append(decoded)
+
             while True:
                 try:
                     chunk = os.read(capture_read_fd, 4096)
                 except OSError:
                     break
                 if not chunk:
-                    break
-                text = pending + chunk.decode("utf-8", errors="replace")
-                pending = ""
-                with sync_lock:
-                    marker = sync_token[0]
-                if marker and marker in text:
-                    before, after = text.split(marker, 1)
-                    buf = _get_stdout()
-                    if buf is not None and before:
-                        buf.append(before)
-                    if after:
-                        buf = _get_stdout()
-                        if buf is not None:
-                            buf.append(after)
-                    sync_event.set()
-                else:
-                    if marker and len(text) > len(marker):
-                        flush_part = text[: len(text) - len(marker)]
-                        pending = text[len(text) - len(marker) :]
-                        buf = _get_stdout()
-                        if buf is not None:
-                            buf.append(flush_part)
-                    elif marker:
-                        pending = text
+                    if pending:
+                        _emit_decoded(pending, final=True)
+                        pending.clear()
                     else:
-                        buf = _get_stdout()
-                        if buf is not None:
-                            buf.append(text)
+                        _emit_decoded(b"", final=True)
+                    break
+                pending.extend(chunk)
+
+                while True:
+                    idx = pending.find(sync_prefix)
+                    if idx == -1:
+                        break
+                    if idx > 0:
+                        _emit_decoded(pending[:idx], final=False)
+                    end_nul = pending.find(b"\x00", idx + prefix_len)
+                    if end_nul == -1:
+                        del pending[:idx]
+                        break
+                    id_bytes = bytes(pending[idx + prefix_len : end_nul])
+                    del pending[: end_nul + 1]
+                    _emit_decoded(b"", final=True)
+                    decoder.reset()
+                    try:
+                        seen_id = int(id_bytes.decode("ascii"))
+                    except (ValueError, UnicodeDecodeError):
+                        seen_id = None
+                    if seen_id is not None:
+                        with sync_cond:
+                            if seen_id > sync_completed_id[0]:
+                                sync_completed_id[0] = seen_id
+                            sync_cond.notify_all()
+
+                if pending and not pending.startswith(sync_prefix):
+                    keep = 0
+                    max_tail = min(len(pending), prefix_len - 1)
+                    for tail_len in range(max_tail, 0, -1):
+                        if sync_prefix.startswith(pending[-tail_len:]):
+                            keep = tail_len
+                            break
+                    flush_end = len(pending) - keep
+                    if flush_end > 0:
+                        _emit_decoded(pending[:flush_end], final=False)
+                        del pending[:flush_end]
 
         drain_thread = threading.Thread(target=_drain_fd1, daemon=True)
         drain_thread.start()
@@ -190,7 +231,7 @@ def _run_kernel():
     out_lock = threading.Lock()
 
     def _emit(payload):
-        line = sentinel + " " + json.dumps(payload, ensure_ascii=False) + "\n"
+        line = "\n" + sentinel + " " + json.dumps(payload, ensure_ascii=False) + "\n"
         with out_lock:
             frame_out.write(line)
             frame_out.flush()
@@ -215,14 +256,14 @@ def _run_kernel():
 
     def oms_read(path, offset=1, limit=None):
         target = _resolve_workspace_file(path)
-        st = os.stat(target)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("oms_read target must be a regular file")
-        if st.st_size > max_read_bytes:
-            raise ValueError(
-                f"file exceeds oms_read limit ({st.st_size} > {max_read_bytes} bytes)"
-            )
         with open(target, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("oms_read target must be a regular file")
+            if st.st_size > max_read_bytes:
+                raise ValueError(
+                    f"file exceeds oms_read limit ({st.st_size} > {max_read_bytes} bytes)"
+                )
             data = handle.read(max_read_bytes + 1)
         if len(data) > max_read_bytes:
             raise ValueError(f"file exceeds oms_read limit ({max_read_bytes} bytes)")
@@ -230,7 +271,11 @@ def _run_kernel():
         if offset > 1 or limit is not None:
             lines = text.splitlines(keepends=True)
             start = max(0, int(offset) - 1)
-            end = start + int(limit) if limit is not None else len(lines)
+            if limit is not None:
+                count = max(0, int(limit))
+                end = start + count
+            else:
+                end = len(lines)
             text = "".join(lines[start:end])
         return text
 
@@ -344,11 +389,12 @@ def _run_kernel():
 
                 result_json, result_repr = _serialize_result(value, cell_cap)
             except BaseException as exc:
+                msg_text, _ = _truncate_utf8(str(exc), cell_cap)
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     status = "error"
                     err_payload = {
                         "ename": type(exc).__name__,
-                        "message": str(exc),
+                        "message": msg_text,
                         "traceback": [],
                     }
                 else:
@@ -357,22 +403,29 @@ def _run_kernel():
                     tb_text, _ = _truncate_utf8("".join(tb_lines), cell_cap)
                     err_payload = {
                         "ename": type(exc).__name__,
-                        "message": str(exc),
+                        "message": msg_text,
                         "traceback": tb_text.splitlines(),
                     }
 
             if capture_read_fd is not None:
-                marker = f"\x00OMS_SYNC_{cell_id}_{nonce}\x00"
-                sync_event.clear()
-                with sync_lock:
-                    sync_token[0] = marker
+                marker = sync_prefix + str(cell_id).encode("ascii") + b"\x00"
                 try:
-                    os.write(1, marker.encode("utf-8"))
-                    sync_event.wait(timeout=0.05)
+                    view = memoryview(marker)
+                    written = 0
+                    while written < len(marker):
+                        step = os.write(1, view[written:])
+                        if step <= 0:
+                            break
+                        written += step
+                    deadline = time.monotonic() + 0.5
+                    with sync_cond:
+                        while sync_completed_id[0] < cell_id:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            sync_cond.wait(timeout=remaining)
                 except OSError:
                     pass
-                with sync_lock:
-                    sync_token[0] = None
 
             with active_lock:
                 active_stdout[0] = None
@@ -408,26 +461,37 @@ const readline = require("node:readline");
 const util = require("node:util");
 const vm = require("node:vm");
 
-function truncateUtf8(text, maxBytes) {
-  const buf = Buffer.from(String(text), "utf8");
-  if (buf.length <= maxBytes) {
-    return { text: String(text), truncated: false };
+function sliceUtf8Bytes(buf, maxBytes) {
+  const cap = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  if (buf.length <= cap) {
+    return { text: buf.toString("utf8"), byteLen: buf.length };
   }
-  const notice = "\n... [output truncated]";
-  const noticeBytes = Buffer.byteLength(notice, "utf8");
-  if (maxBytes <= noticeBytes) {
-    return { text: buf.subarray(0, maxBytes).toString("utf8"), truncated: true };
-  }
-  let end = maxBytes - noticeBytes;
+  let end = cap;
   while (end > 0 && (buf[end] & 0xc0) === 0x80) {
     end -= 1;
   }
-  return { text: buf.subarray(0, end).toString("utf8") + notice, truncated: true };
+  return { text: buf.subarray(0, end).toString("utf8"), byteLen: end };
+}
+
+function truncateUtf8(text, maxBytes) {
+  const str = String(text);
+  const cap = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= cap) {
+    return { text: str, truncated: false };
+  }
+  const notice = "\n... [output truncated]";
+  const noticeBytes = Buffer.byteLength(notice, "utf8");
+  if (cap <= noticeBytes) {
+    return { text: sliceUtf8Bytes(buf, cap).text, truncated: true };
+  }
+  const bodyCap = cap - noticeBytes;
+  return { text: sliceUtf8Bytes(buf, bodyCap).text + notice, truncated: true };
 }
 
 class BoundedBuffer {
   constructor(maxBytes) {
-    this.maxBytes = Math.max(1, Number(maxBytes) || 65536);
+    this.maxBytes = Math.max(1, Math.floor(Number(maxBytes) || 65536));
     this.chunks = [];
     this.used = 0;
     this.truncated = false;
@@ -436,6 +500,7 @@ class BoundedBuffer {
   append(text) {
     const str = String(text);
     if (!str) return;
+    if (this.truncated) return;
     const buf = Buffer.from(str, "utf8");
     const rem = this.maxBytes - this.used;
     if (rem <= 0) {
@@ -447,13 +512,11 @@ class BoundedBuffer {
       this.used += buf.length;
       return;
     }
-    let end = rem;
-    while (end > 0 && (buf[end] & 0xc0) === 0x80) {
-      end -= 1;
+    const piece = sliceUtf8Bytes(buf, rem);
+    if (piece.byteLen > 0) {
+      this.chunks.push(piece.text);
+      this.used += piece.byteLen;
     }
-    const piece = buf.subarray(0, end).toString("utf8");
-    this.chunks.push(piece);
-    this.used += end;
     this.truncated = true;
   }
 
@@ -462,8 +525,82 @@ class BoundedBuffer {
   }
 }
 
+const VM_BOOTSTRAP = `(function(readFn, truncFn, outFn, errFn, workspacePath) {
+  "use strict";
+  const vmError = Error;
+  const vmJsonParse = JSON.parse;
+  const vmJsonStringify = JSON.stringify;
+  const vmObjectEntries = Object.entries;
+
+  function formatArg(val) {
+    if (typeof val === "string") return val;
+    if (val === null) return "null";
+    if (val === undefined) return "undefined";
+    if (typeof val === "object") {
+      try { return vmJsonStringify(val); } catch (_) {}
+    }
+    try { return String(val); } catch (_) { return "[unprintable]"; }
+  }
+
+  function formatArgs(args) {
+    const parts = [];
+    for (let idx = 0; idx < args.length; idx += 1) {
+      parts.push(formatArg(args[idx]));
+    }
+    return parts.join(" ") + "\\n";
+  }
+
+  globalThis.console = {
+    log: function log(...args) { outFn(formatArgs(args)); },
+    info: function info(...args) { outFn(formatArgs(args)); },
+    debug: function debug(...args) { outFn(formatArgs(args)); },
+    warn: function warn(...args) { errFn(formatArgs(args)); },
+    error: function error(...args) { errFn(formatArgs(args)); },
+  };
+
+  globalThis.oms_read = function oms_read(relPath, offset = 1, limit = null) {
+    if (typeof relPath !== "string" || relPath.length === 0 || relPath.includes("\\0")) {
+      throw new vmError("oms_read path must be a non-empty string without NUL bytes");
+    }
+    const off = Number(offset);
+    const lim = limit === null || limit === undefined ? null : Number(limit);
+    const res = readFn(relPath, off, lim);
+    if (res.charCodeAt(0) === 69) {
+      throw new vmError(res.slice(1));
+    }
+    return res.slice(1);
+  };
+
+  globalThis.oms_json = function oms_json(relPath) {
+    return vmJsonParse(globalThis.oms_read(relPath));
+  };
+
+  globalThis.oms_truncate = function oms_truncate(text, maxBytes = null) {
+    const cap = maxBytes === null || maxBytes === undefined ? null : Number(maxBytes);
+    return truncFn(String(text), cap);
+  };
+
+  globalThis.oms_workspace = function oms_workspace() {
+    return workspacePath;
+  };
+
+  return function injectBindings(rawJson) {
+    const parsed = vmJsonParse(rawJson);
+    globalThis.oms_input = parsed;
+    const entries = vmObjectEntries(parsed);
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const key = entries[idx][0];
+      const val = entries[idx][1];
+      if (/^[A-Za-z$][A-Za-z0-9_$]*$/.test(key) && !key.startsWith("_")) {
+        globalThis[key] = val;
+      }
+    }
+  };
+})`;
+
 (async () => {
   const rawStdoutWrite = process.stdout.write.bind(process.stdout);
+  const utf8StrictDecoder = new TextDecoder("utf-8", { fatal: true });
   let activeStdout = null;
   let activeStderr = null;
 
@@ -490,11 +627,12 @@ class BoundedBuffer {
 
   const sentinel = String(initMsg.sentinel);
   const workspaceReal = fs.realpathSync(String(initMsg.workspace));
-  const maxReadBytes = Math.max(1, Number(initMsg.max_read_bytes) || 262144);
-  const defaultMaxOutput = Math.max(1, Number(initMsg.max_output_bytes) || 65536);
+  const maxReadBytes = Math.max(1, Math.floor(Number(initMsg.max_read_bytes) || 262144));
+  const defaultMaxOutput = Math.max(1, Math.floor(Number(initMsg.max_output_bytes) || 65536));
 
   function emit(payload) {
-    rawStdoutWrite(sentinel + " " + JSON.stringify(payload) + "\n");
+    const frameBuf = Buffer.from("\n" + sentinel + " " + JSON.stringify(payload) + "\n", "utf8");
+    rawStdoutWrite(frameBuf);
   }
 
   function resolveWorkspaceFile(relPath) {
@@ -505,7 +643,12 @@ class BoundedBuffer {
       ? fs.realpathSync(relPath)
       : fs.realpathSync(path.join(workspaceReal, relPath));
     const relative = path.relative(workspaceReal, target);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+    if (
+      relative === ".." ||
+      relative.startsWith(".." + path.sep) ||
+      relative.startsWith("../") ||
+      path.isAbsolute(relative)
+    ) {
       throw new Error("path escapes workspace root");
     }
     return target;
@@ -513,69 +656,96 @@ class BoundedBuffer {
 
   function omsRead(relPath, offset = 1, limit = null) {
     const target = resolveWorkspaceFile(relPath);
-    const st = fs.statSync(target);
-    if (!st.isFile()) {
-      throw new Error("oms_read target must be a regular file");
+    const fd = fs.openSync(target, "r");
+    let rawBuf;
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        throw new Error("oms_read target must be a regular file");
+      }
+      if (st.size > maxReadBytes) {
+        throw new Error(`file exceeds oms_read limit (${st.size} > ${maxReadBytes} bytes)`);
+      }
+      const buf = Buffer.allocUnsafe(maxReadBytes + 1);
+      let totalRead = 0;
+      while (totalRead < buf.length) {
+        const readLen = fs.readSync(fd, buf, totalRead, buf.length - totalRead, null);
+        if (readLen <= 0) break;
+        totalRead += readLen;
+      }
+      if (totalRead > maxReadBytes) {
+        throw new Error(`file exceeds oms_read limit (${maxReadBytes} bytes)`);
+      }
+      rawBuf = buf.subarray(0, totalRead);
+    } finally {
+      fs.closeSync(fd);
     }
-    if (st.size > maxReadBytes) {
-      throw new Error(`file exceeds oms_read limit (${st.size} > ${maxReadBytes} bytes)`);
-    }
-    let text = fs.readFileSync(target, "utf8");
-    if (Buffer.byteLength(text, "utf8") > maxReadBytes) {
-      throw new Error(`file exceeds oms_read limit (${maxReadBytes} bytes)`);
-    }
-    if (offset > 1 || limit !== null) {
+    let text = utf8StrictDecoder.decode(rawBuf);
+    const offNum = Number(offset);
+    const start = Number.isFinite(offNum) ? Math.max(0, Math.trunc(offNum) - 1) : 0;
+    if (start > 0 || (limit !== null && limit !== undefined)) {
       const splitLines = text.match(/[^\n]*\n|[^\n]+/g) || [];
-      const start = Math.max(0, Number(offset) - 1);
-      const end = limit !== null ? start + Number(limit) : splitLines.length;
+      let end = splitLines.length;
+      if (limit !== null && limit !== undefined) {
+        const limNum = Number(limit);
+        const count = Number.isFinite(limNum) ? Math.max(0, Math.trunc(limNum)) : 0;
+        end = Math.min(splitLines.length, start + count);
+      }
       text = splitLines.slice(start, end).join("");
     }
     return text;
   }
 
-  function omsJson(relPath) {
-    return JSON.parse(omsRead(relPath));
-  }
-
-  function omsTruncate(text, maxBytes = defaultMaxOutput) {
-    return truncateUtf8(String(text), Math.max(1, Number(maxBytes) || defaultMaxOutput)).text;
-  }
-
-  function omsWorkspace() {
-    return workspaceReal;
-  }
-
-  function makeConsole() {
-    const fmt = (...args) => util.format(...args) + "\n";
-    return {
-      log: (...args) => { if (activeStdout) activeStdout.append(fmt(...args)); },
-      info: (...args) => { if (activeStdout) activeStdout.append(fmt(...args)); },
-      debug: (...args) => { if (activeStdout) activeStdout.append(fmt(...args)); },
-      warn: (...args) => { if (activeStderr) activeStderr.append(fmt(...args)); },
-      error: (...args) => { if (activeStderr) activeStderr.append(fmt(...args)); },
-    };
-  }
-
-  function freshContext() {
-    return vm.createContext({
-      console: makeConsole(),
-      oms_read: omsRead,
-      oms_json: omsJson,
-      oms_truncate: omsTruncate,
-      oms_workspace: omsWorkspace,
-      Buffer,
-      URL,
-      URLSearchParams,
-      TextEncoder,
-      TextDecoder,
-    });
+  function freshSession() {
+    const ctx = vm.createContext(Object.create(null));
+    const bridgeRead = Object.setPrototypeOf((relPath, offset, limit) => {
+      try {
+        return "O" + omsRead(relPath, offset, limit);
+      } catch (err) {
+        const msg = err && err.message ? String(err.message) : String(err);
+        return "E" + msg;
+      }
+    }, null);
+    const bridgeTruncate = Object.setPrototypeOf((text, maxBytes) => {
+      try {
+        const cap =
+          maxBytes === null || maxBytes === undefined
+            ? defaultMaxOutput
+            : Math.max(1, Math.floor(Number(maxBytes)) || defaultMaxOutput);
+        return truncateUtf8(String(text), cap).text;
+      } catch (_) {
+        return "";
+      }
+    }, null);
+    const bridgeOut = Object.setPrototypeOf((text) => {
+      try {
+        if (activeStdout) activeStdout.append(String(text));
+      } catch (_) {}
+    }, null);
+    const bridgeErr = Object.setPrototypeOf((text) => {
+      try {
+        if (activeStderr) activeStderr.append(String(text));
+      } catch (_) {}
+    }, null);
+    const install = vm.runInContext(VM_BOOTSTRAP, ctx, { filename: "<bootstrap>" });
+    const injectBindings = install(
+      bridgeRead,
+      bridgeTruncate,
+      bridgeOut,
+      bridgeErr,
+      workspaceReal
+    );
+    return { ctx, injectBindings };
   }
 
   function serializeResult(value, maxBytes) {
     if (value === undefined) {
       return { result: null, resultRepr: null };
     }
-    const repr = truncateUtf8(util.inspect(value, { depth: 4, maxArrayLength: 100 }), maxBytes).text;
+    const repr = truncateUtf8(
+      util.inspect(value, { customInspect: false, depth: 4, maxArrayLength: 100 }),
+      maxBytes
+    ).text;
     try {
       const encoded = JSON.stringify(value);
       if (encoded !== undefined && Buffer.byteLength(encoded, "utf8") <= maxBytes) {
@@ -587,7 +757,7 @@ class BoundedBuffer {
     return { result: null, resultRepr: repr };
   }
 
-  let context = freshContext();
+  let session = freshSession();
   let executionCount = 0;
 
   emit({ type: "ready", runtime: "javascript", version: process.version });
@@ -600,11 +770,12 @@ class BoundedBuffer {
     const req = JSON.parse(rawLine);
 
     if (req.type === "exit") {
+      rl.close();
       break;
     }
 
     if (req.type === "reset") {
-      context = freshContext();
+      session = freshSession();
       executionCount = 0;
       emit({
         type: "done",
@@ -626,7 +797,7 @@ class BoundedBuffer {
       const cellId = Number(req.id);
       const nonce = String(req.nonce);
       const code = String(req.code);
-      const cellCap = Math.max(1, Number(req.max_output_bytes) || defaultMaxOutput);
+      const cellCap = Math.max(1, Math.floor(Number(req.max_output_bytes) || defaultMaxOutput));
 
       activeStdout = new BoundedBuffer(cellCap);
       activeStderr = new BoundedBuffer(cellCap);
@@ -639,22 +810,34 @@ class BoundedBuffer {
 
       try {
         if (req.bindings && typeof req.bindings === "object" && !Array.isArray(req.bindings)) {
-          context.oms_input = req.bindings;
-          for (const [key, val] of Object.entries(req.bindings)) {
-            if (/^[A-Za-z$][A-Za-z0-9_$]*$/.test(key) && !key.startsWith("_")) {
-              context[key] = val;
-            }
-          }
+          session.injectBindings(JSON.stringify(req.bindings));
         }
-        const value = vm.runInContext(code, context, { filename: "<eval>" });
+        const value = vm.runInContext(code, session.ctx, { filename: "<eval>" });
         const serialized = serializeResult(value, cellCap);
         result = serialized.result;
         resultRepr = serialized.resultRepr;
       } catch (err) {
         status = "error";
-        const name = err && err.name ? String(err.name) : "Error";
-        const message = err && err.message ? String(err.message) : String(err);
-        const stack = err && err.stack ? truncateUtf8(String(err.stack), cellCap).text.split("\n") : [];
+        let name = "Error";
+        let message = "Error";
+        let stack = [];
+        try {
+          if (err && err.name !== undefined && err.name !== null) {
+            name = truncateUtf8(String(err.name), 256).text;
+          }
+        } catch (_) {}
+        try {
+          if (err && err.message !== undefined && err.message !== null) {
+            message = truncateUtf8(String(err.message), cellCap).text;
+          } else {
+            message = truncateUtf8(String(err), cellCap).text;
+          }
+        } catch (_) {}
+        try {
+          if (err && err.stack) {
+            stack = truncateUtf8(String(err.stack), cellCap).text.split("\n");
+          }
+        } catch (_) {}
         errPayload = { ename: name, message, traceback: stack };
       }
 
@@ -680,3 +863,36 @@ class BoundedBuffer {
   }
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::{JS_RUNNER_SCRIPT, PYTHON_RUNNER_SCRIPT};
+
+    #[test]
+    fn js_runner_enforces_hardened_vm_context_bounded_reads_and_leading_newline_framing() {
+        assert!(JS_RUNNER_SCRIPT.contains("vm.createContext(Object.create(null))"));
+        assert!(JS_RUNNER_SCRIPT.contains("customInspect: false"));
+        assert!(JS_RUNNER_SCRIPT.contains(
+            r#"Buffer.from("\n" + sentinel + " " + JSON.stringify(payload) + "\n", "utf8")"#
+        ));
+        assert!(JS_RUNNER_SCRIPT.contains("fs.openSync(target, \"r\")"));
+        assert!(JS_RUNNER_SCRIPT.contains("fs.fstatSync(fd)"));
+        assert!(JS_RUNNER_SCRIPT.contains("Buffer.allocUnsafe(maxReadBytes + 1)"));
+        assert!(!JS_RUNNER_SCRIPT.contains("readFileSync"));
+        assert!(JS_RUNNER_SCRIPT.contains(r#"relative === ".." ||"#));
+        assert!(JS_RUNNER_SCRIPT.contains("if (this.truncated) return;"));
+        assert!(JS_RUNNER_SCRIPT.contains("if (cap <= noticeBytes) {\n    return { text: sliceUtf8Bytes(buf, cap).text, truncated: true };"));
+        assert!(JS_RUNNER_SCRIPT.contains("Math.max(0, Math.trunc(limNum))"));
+    }
+
+    #[test]
+    fn python_runner_uses_incremental_utf8_decoding_and_non_leaking_sync_markers() {
+        assert!(
+            PYTHON_RUNNER_SCRIPT.contains(r#"codecs.getincrementaldecoder("utf-8")("replace")"#)
+        );
+        assert!(PYTHON_RUNNER_SCRIPT.contains("sync_secret = os.urandom(16).hex()"));
+        assert!(PYTHON_RUNNER_SCRIPT.contains("if self._truncated:\n                return"));
+        assert!(PYTHON_RUNNER_SCRIPT.contains("count = max(0, int(limit))"));
+        assert!(PYTHON_RUNNER_SCRIPT.contains(r#""\n" + sentinel + " " + json.dumps"#));
+    }
+}

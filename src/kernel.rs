@@ -32,8 +32,9 @@ use crate::{
 
 const MAX_STDERR_CAPTURE_BYTES: usize = 32 * 1024;
 const SHUTDOWN_GRACE_MS: u64 = 300;
+const MAX_FRAME_LINE_MULTIPLIER: usize = 24;
 const MAX_FRAME_LINE_OVERHEAD_BYTES: usize = 128 * 1024;
-const HARD_MAX_FRAME_LINE_BYTES: usize = 4 * 1024 * 1024;
+const HARD_MAX_FRAME_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parameters for dispatching one evaluated cell to a live [`ConfinedKernelProcess`].
 pub(crate) struct CellDispatch<'cell> {
@@ -171,6 +172,7 @@ impl ConfinedKernelProcess {
         }
 
         let mut raw_stdout = BoundedOutputBuffer::new(max_output_bytes);
+        let mut pending_newline = false;
         let max_line_bytes = compute_max_frame_line_bytes(max_output_bytes);
         let deadline = Duration::from_millis(timeout_ms);
 
@@ -182,7 +184,13 @@ impl ConfinedKernelProcess {
             }
             wait_res = timeout(
                 deadline,
-                self.await_done_frame(cell_id, &nonce, max_line_bytes, &mut raw_stdout),
+                self.await_done_frame(
+                    cell_id,
+                    &nonce,
+                    max_line_bytes,
+                    &mut raw_stdout,
+                    &mut pending_newline,
+                ),
             ) => wait_res,
         };
 
@@ -191,6 +199,9 @@ impl ConfinedKernelProcess {
         match outcome {
             Err(_elapsed) => {
                 self.kill_now().await;
+                if pending_newline {
+                    raw_stdout.push_str("\n");
+                }
                 let (partial_stdout, stdout_trunc) = raw_stdout.into_parts();
                 let (partial_stderr, stderr_trunc) = self.take_raw_stderr(max_output_bytes);
                 Ok(EvalOutcome {
@@ -243,10 +254,17 @@ impl ConfinedKernelProcess {
         })?;
         self.write_inbound_line(&encoded).await?;
         let mut discard = BoundedOutputBuffer::new(4096);
+        let mut pending_newline = false;
         let max_line_bytes = compute_max_frame_line_bytes(4096);
         let wait_res = timeout(
             Duration::from_millis(timeout_ms),
-            self.await_done_frame(cell_id, &nonce, max_line_bytes, &mut discard),
+            self.await_done_frame(
+                cell_id,
+                &nonce,
+                max_line_bytes,
+                &mut discard,
+                &mut pending_newline,
+            ),
         )
         .await;
         match wait_res {
@@ -353,8 +371,10 @@ impl ConfinedKernelProcess {
                         });
                     }
                 },
-                ClassifiedLine::UntrustedStdout(_) => {
-                    ignored_lines = ignored_lines.saturating_add(1);
+                ClassifiedLine::UntrustedStdout(text) => {
+                    if text != "\n" && text != "\r\n" {
+                        ignored_lines = ignored_lines.saturating_add(1);
+                    }
                     if ignored_lines > 64 {
                         return Err(EvalError::KernelStartFailed {
                             language: self.language,
@@ -372,6 +392,7 @@ impl ConfinedKernelProcess {
         expected_nonce: &CellNonce,
         max_line_bytes: usize,
         raw_stdout: &mut BoundedOutputBuffer,
+        pending_newline: &mut bool,
     ) -> Result<KernelOutboundFrame, EvalError> {
         loop {
             let Some(line) = read_line_bounded(&mut self.stdout, max_line_bytes).await? else {
@@ -387,10 +408,20 @@ impl ConfinedKernelProcess {
             };
             match classify_stdout_line(&line, &self.sentinel)? {
                 ClassifiedLine::UntrustedStdout(text) => {
-                    raw_stdout.push_str(&text);
+                    if *pending_newline {
+                        raw_stdout.push_str("\n");
+                        *pending_newline = false;
+                    }
+                    if let Some(without_nl) = text.strip_suffix('\n') {
+                        raw_stdout.push_str(without_nl);
+                        *pending_newline = true;
+                    } else {
+                        raw_stdout.push_str(&text);
+                    }
                 }
                 ClassifiedLine::Frame(frame) => {
                     validate_done_frame(&frame, expected_cell_id, expected_nonce)?;
+                    *pending_newline = false;
                     return Ok(*frame);
                 }
             }
@@ -559,9 +590,14 @@ fn spawn_stderr_drain(
     })
 }
 
-fn compute_max_frame_line_bytes(max_output_bytes: usize) -> usize {
+/// Compute the maximum serialized frame line length for a cell capped at `max_output_bytes`.
+///
+/// Accounts for worst-case 6x JSON `\u00XX` escaping across `stdout`, `stderr`, `result_repr`,
+/// and `error` fields plus `result` and JSON envelope overhead so valid control-character output
+/// never triggers a spurious `KernelProtocolViolation`.
+pub(crate) fn compute_max_frame_line_bytes(max_output_bytes: usize) -> usize {
     max_output_bytes
-        .saturating_mul(4)
+        .saturating_mul(MAX_FRAME_LINE_MULTIPLIER)
         .saturating_add(MAX_FRAME_LINE_OVERHEAD_BYTES)
         .min(HARD_MAX_FRAME_LINE_BYTES)
 }
@@ -610,5 +646,21 @@ async fn read_line_bounded(
         }
         raw.extend_from_slice(available);
         reader.consume(chunk_len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_max_frame_line_bytes;
+    use crate::types::{DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES};
+
+    #[test]
+    fn frame_line_limit_accommodates_worst_case_json_control_char_escaping() {
+        let default_cap = compute_max_frame_line_bytes(DEFAULT_MAX_OUTPUT_BYTES);
+        // 6x `\u00XX` escaping across stdout + stderr + result_repr + overhead.
+        assert!(default_cap >= DEFAULT_MAX_OUTPUT_BYTES.saturating_mul(18));
+
+        let hard_cap = compute_max_frame_line_bytes(HARD_MAX_OUTPUT_BYTES);
+        assert!(hard_cap >= HARD_MAX_OUTPUT_BYTES.saturating_mul(18));
     }
 }

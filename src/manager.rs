@@ -212,20 +212,35 @@ impl EvalKernelManager {
 
         let key = EvalSessionKey::new(session_id, branch_id, language);
         let slot = self.get_or_insert_slot(key)?;
+        slot.touch(self.next_lru_tick());
         let mut guard = slot.process.lock().await;
         if let Some(mut existing) = guard.take() {
             existing.shutdown().await;
         }
-        let kernel_id = self.allocate_kernel_id()?;
-        let fresh = ConfinedKernelProcess::spawn(
+        let kernel_id = match self.allocate_kernel_id() {
+            Ok(id) => id,
+            Err(error) => {
+                self.remove_slot_if_same(key, &slot);
+                return Err(error);
+            }
+        };
+        match ConfinedKernelProcess::spawn(
             kernel_id,
             language,
             &self.config,
             &self.canonical_workspace,
         )
-        .await?;
-        *guard = Some(fresh);
-        Ok(())
+        .await
+        {
+            Ok(fresh) => {
+                *guard = Some(fresh);
+                Ok(())
+            }
+            Err(error) => {
+                self.remove_slot_if_same(key, &slot);
+                Err(error)
+            }
+        }
     }
 
     /// Gracefully shut down and remove one session's kernel. Returns `true` if a kernel existed.
@@ -302,7 +317,11 @@ impl EvalKernelManager {
 
         match eval_res {
             Ok(output) => {
-                let result_repr = Some(output.value.display_text());
+                let result_repr =
+                    Some(output.value.display_text_bounded(
+                        max_output_bytes,
+                        self.config.limits.expr_max_ast_depth,
+                    ));
                 let result_json = output.value.to_json()?;
                 Ok(EvalOutcome {
                     language: EvalLanguage::Expr,
@@ -381,22 +400,47 @@ impl EvalKernelManager {
         let needs_spawn = guard.as_ref().is_none_or(|process| !process.is_alive());
         if needs_spawn {
             if guard.is_some() {
+                *guard = None;
                 restarted = true;
             }
-            let kernel_id = self.allocate_kernel_id()?;
-            let fresh = ConfinedKernelProcess::spawn(
+            let kernel_id = match self.allocate_kernel_id() {
+                Ok(id) => id,
+                Err(error) => {
+                    self.remove_slot_if_same(key, &slot);
+                    return Err(error);
+                }
+            };
+            match ConfinedKernelProcess::spawn(
                 kernel_id,
                 request.language,
                 &self.config,
                 &self.canonical_workspace,
             )
-            .await?;
-            *guard = Some(fresh);
+            .await
+            {
+                Ok(fresh) => {
+                    *guard = Some(fresh);
+                }
+                Err(error) => {
+                    self.remove_slot_if_same(key, &slot);
+                    return Err(error);
+                }
+            }
         }
 
-        let cell_id = self.allocate_cell_id()?;
+        let cell_id = match self.allocate_cell_id() {
+            Ok(id) => id,
+            Err(error) => {
+                if guard.as_ref().is_none_or(|process| !process.is_alive()) {
+                    *guard = None;
+                    self.remove_slot_if_same(key, &slot);
+                }
+                return Err(error);
+            }
+        };
         let outcome = {
             let Some(process) = guard.as_mut() else {
+                self.remove_slot_if_same(key, &slot);
                 return Err(EvalError::KernelStartFailed {
                     language: request.language,
                     reason: "kernel process slot unexpectedly empty after spawn".to_owned(),
@@ -415,17 +459,42 @@ impl EvalKernelManager {
                 .await
         };
 
-        let is_dead = guard.as_ref().is_some_and(|process| !process.is_alive());
+        let is_dead = guard.as_ref().is_none_or(|process| !process.is_alive());
         if is_dead {
             *guard = None;
+            self.remove_slot_if_same(key, &slot);
         }
         outcome
+    }
+
+    fn remove_slot_if_same(&self, key: EvalSessionKey, slot: &Arc<KernelSlot>) {
+        let mut slots = lock_unpoisoned(&self.external_slots);
+        if slots
+            .get(&key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, slot))
+        {
+            slots.remove(&key);
+        }
     }
 
     fn get_or_insert_slot(&self, key: EvalSessionKey) -> Result<Arc<KernelSlot>, EvalError> {
         let mut slots = lock_unpoisoned(&self.external_slots);
         if let Some(existing) = slots.get(&key) {
             return Ok(Arc::clone(existing));
+        }
+
+        // First reclaim any idle slots whose kernel subprocess is already dead/empty so LRU
+        // eviction never kills an older live kernel while dead slots occupy capacity.
+        let dead_keys: Vec<EvalSessionKey> = slots
+            .iter()
+            .filter_map(|(slot_key, slot)| {
+                let guard = slot.process.try_lock().ok()?;
+                let is_dead = guard.as_ref().is_none_or(|process| !process.is_alive());
+                is_dead.then_some(*slot_key)
+            })
+            .collect();
+        for dead_key in dead_keys {
+            slots.remove(&dead_key);
         }
 
         if slots.len() >= self.config.limits.max_active_kernels {

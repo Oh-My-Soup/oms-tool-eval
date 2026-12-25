@@ -190,8 +190,8 @@ async fn python_kernel_prelude_oms_read_and_oms_json_enforce_workspace_boundary(
         .unwrap();
     assert!(!escaped.is_error(), "{escaped:?}");
     let obj = escaped.result.unwrap();
-    assert_ne!(obj["helper"], json!("leaked"));
-    assert_ne!(obj["raw"], json!("leaked"));
+    assert_eq!(obj["helper"], json!("PermissionError"));
+    assert_eq!(obj["raw"], json!("PermissionError"));
 
     manager.shutdown_all().await;
 }
@@ -433,35 +433,45 @@ async fn python_kernel_blocks_network_subprocesses_and_workspace_writes_when_rea
     if !python_confined_available(&config) {
         return;
     }
+
+    // Bind a real live loopback TCP listener so an unconfined socket connection would succeed
+    // (avoiding false-green `ConnectionRefusedError` on an unbound port).
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_port = live_listener.local_addr().unwrap().port();
+
     let manager = EvalKernelManager::new(config).unwrap();
 
-    let probe_code = r"
-import socket, subprocess
-res = {}
+    let probe_code = format!(
+        r"
+import errno, socket, subprocess, sys
+res = {{}}
 try:
-    with open('should_not_write.txt', 'w') as f:
-        f.write('boom')
+    with open('should_not_write.txt', 'w') as fh:
+        fh.write('boom')
     res['write'] = 'allowed'
-except Exception as e:
-    res['write'] = type(e).__name__
+except Exception as exc:
+    res['write'] = type(exc).__name__
 
 try:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(0.5)
-    s.connect(('127.0.0.1', 9))
-    s.close()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.5)
+    sock.connect(('127.0.0.1', {live_port}))
+    sock.close()
     res['net'] = 'allowed'
-except Exception as e:
-    res['net'] = type(e).__name__
+except Exception as exc:
+    res['net'] = type(exc).__name__
+    res['net_errno'] = getattr(exc, 'errno', None)
 
 try:
-    subprocess.run(['/bin/true'], check=False)
+    subprocess.run([sys.executable, '-c', 'pass'], check=False)
     res['subproc'] = 'allowed'
-except Exception as e:
-    res['subproc'] = type(e).__name__
+except Exception as exc:
+    res['subproc'] = type(exc).__name__
+    res['subproc_errno'] = getattr(exc, 'errno', None)
 
 res
-";
+"
+    );
 
     let outcome = manager
         .execute(
@@ -475,11 +485,12 @@ res
         )
         .await
         .unwrap();
+    drop(live_listener);
     assert!(!outcome.is_error(), "{outcome:?}");
     let res = outcome.result.unwrap();
-    assert_ne!(res["write"], json!("allowed"));
-    assert_ne!(res["net"], json!("allowed"));
-    assert_ne!(res["subproc"], json!("allowed"));
+    assert_eq!(res["write"], json!("PermissionError"), "{res:?}");
+    assert_eq!(res["net"], json!("PermissionError"), "{res:?}");
+    assert_eq!(res["subproc"], json!("PermissionError"), "{res:?}");
     assert!(!workspace.path().join("should_not_write.txt").exists());
 
     manager.shutdown_all().await;
@@ -893,6 +904,263 @@ async fn javascript_kernel_persists_state_and_prelude_when_node_is_available() {
         .unwrap();
     assert!(!second.is_error(), "{second:?}");
     assert_eq!(second.result, Some(json!(50)));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_handles_full_budget_control_char_output_without_protocol_violation() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    // 64 KiB of `\x01` expands 6x into `\u0001` JSON escapes (~393 KiB) inside the done frame.
+    let ctrl_res = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "print('\\x01' * 65536, end='')\n'survived'",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!ctrl_res.is_error(), "{ctrl_res:?}");
+    assert_eq!(ctrl_res.stdout.len(), 65_536);
+    assert_eq!(ctrl_res.result, Some(json!("survived")));
+
+    // Kernel must remain healthy after the large control-character frame.
+    let follow_up = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "1 + 1",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!follow_up.is_error(), "{follow_up:?}");
+    assert_eq!(follow_up.kernel_id, ctrl_res.kernel_id);
+    assert_eq!(follow_up.result, Some(json!(2)));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_preserves_contiguous_prefix_on_multibyte_truncation() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import sys\nsys.stdout.write('abc')\nsys.stdout.write('🚀')\nsys.stdout.write('xy')\n'ok'",
+            )
+            .with_max_output_bytes(5),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    assert!(outcome.truncated);
+    assert_eq!(outcome.stdout, "abc");
+    assert_eq!(outcome.result, Some(json!("ok")));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_decodes_utf8_split_across_raw_fd_reads_without_sync_marker_leak() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    // Place a 4-byte emoji straddling the 4096-byte raw `os.read(capture_read_fd, 4096)` boundary.
+    let split_utf8 = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import os\npayload = ('a' * 4094 + '🚀' + 'tail').encode('utf-8')\nos.write(1, payload)\n'ok'",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!split_utf8.is_error(), "{split_utf8:?}");
+    assert!(
+        !split_utf8.stdout.contains('\u{FFFD}'),
+        "split UTF-8 across 4096-byte raw fd read must not corrupt into U+FFFD"
+    );
+    assert!(split_utf8.stdout.ends_with("🚀tail"));
+
+    // Large raw fd 1 burst followed by a clean cell must never leak internal sync markers.
+    let burst = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import os\nfor idx in range(64):\n    os.write(1, b'z' * 4096)\n'burst'",
+            )
+            .with_max_output_bytes(1024),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!burst.is_error(), "{burst:?}");
+    assert!(!burst.stdout.contains("OMS_SYNC"));
+
+    let clean_next = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "print('clean')\n'after'",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!clean_next.is_error(), "{clean_next:?}");
+    assert_eq!(clean_next.stdout, "clean\n");
+    assert!(!clean_next.stdout.contains("OMS_SYNC"));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_oms_read_handles_negative_limit_and_double_dot_filename() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    fs::write(workspace.path().join("..meta"), "one\ntwo\nthree\n").unwrap();
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "{\"full\": oms_read('..meta'), \"neg\": oms_read('..meta', 1, -1), \"zero\": oms_read('..meta', 1, 0), \"line2\": oms_read('..meta', 2, 1)}",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    assert_eq!(
+        outcome.result,
+        Some(json!({
+            "full": "one\ntwo\nthree\n",
+            "neg": "",
+            "zero": "",
+            "line2": "two\n",
+        }))
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_reclaims_dead_slot_before_evicting_older_live_kernel() {
+    let workspace = tempfile::tempdir().unwrap();
+    let limits = oms_tool_eval::EvalLimits {
+        max_active_kernels: 2,
+        ..oms_tool_eval::EvalLimits::default()
+    };
+    let config = EvalConfig::new(workspace.path()).with_limits(limits);
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    // Session 1 starts first (older `last_used_epoch`) and holds persistent state.
+    let session_one = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(1),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "preserved = 777\npreserved",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!session_one.is_error(), "{session_one:?}");
+    let session_one_kernel_id = session_one.kernel_id;
+
+    // Session 2 starts second (newer `last_used_epoch`), then times out so its kernel dies.
+    let session_two_timeout = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(2),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import time\ntime.sleep(30)",
+            )
+            .with_timeout_ms(200),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(session_two_timeout.timed_out());
+
+    // Session 3 enters; dead slot from session 2 must be reclaimed instead of evicting session 1!
+    let session_three = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(3),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "3",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!session_three.is_error(), "{session_three:?}");
+
+    assert!(manager.has_live_kernel(SessionId::new(1), BranchId::initial(), EvalLanguage::Python));
+    let session_one_check = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(1),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "preserved",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!session_one_check.is_error(), "{session_one_check:?}");
+    assert_eq!(session_one_check.kernel_id, session_one_kernel_id);
+    assert_eq!(session_one_check.result, Some(json!(777)));
 
     manager.shutdown_all().await;
 }

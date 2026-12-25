@@ -1,11 +1,14 @@
-//! Step-bounded, checked-arithmetic AST evaluator for the pure-Rust sandboxed expression runtime.
+//! Step-bounded, budget-bounded, checked-arithmetic AST evaluator for the pure-Rust sandboxed
+//! expression runtime (`CS-36`, `CS-37`).
 
 use std::{cmp::Ordering, collections::BTreeMap, path::Path};
 
 use crate::{
     error::EvalError,
     expr::{
-        ExprValue, builtins,
+        ExprValue, MAX_SESSION_BINDINGS,
+        budget::{ValueBudget, ValueMetrics},
+        builtins,
         parser::{BinaryOp, Expr, Stmt, UnaryOp},
     },
     output::BoundedOutputBuffer,
@@ -14,40 +17,70 @@ use crate::{
 
 pub(super) struct Evaluator<'ctx> {
     bindings: &'ctx mut BTreeMap<String, ExprValue>,
+    binding_metrics: &'ctx mut BTreeMap<String, ValueMetrics>,
+    budget: &'ctx mut ValueBudget,
     stdout: &'ctx mut BoundedOutputBuffer,
     workspace_dir: Option<&'ctx Path>,
     limits: &'ctx EvalLimits,
     steps: usize,
+    eval_depth: usize,
+    max_eval_depth: usize,
 }
 
 impl<'ctx> Evaluator<'ctx> {
     pub(super) fn new(
         bindings: &'ctx mut BTreeMap<String, ExprValue>,
+        binding_metrics: &'ctx mut BTreeMap<String, ValueMetrics>,
+        budget: &'ctx mut ValueBudget,
         stdout: &'ctx mut BoundedOutputBuffer,
         workspace_dir: Option<&'ctx Path>,
         limits: &'ctx EvalLimits,
     ) -> Self {
+        let max_eval_depth = limits.expr_max_ast_depth.saturating_mul(4).max(256);
         Self {
             bindings,
+            binding_metrics,
+            budget,
             stdout,
             workspace_dir,
             limits,
             steps: 0,
+            eval_depth: 0,
+            max_eval_depth,
         }
     }
 
     pub(super) fn eval_program(&mut self, stmts: &[Stmt]) -> Result<ExprValue, EvalError> {
         let mut last = ExprValue::Null;
-        for stmt in stmts {
+        let last_index = stmts.len().saturating_sub(1);
+        for (index, stmt) in stmts.iter().enumerate() {
             self.tick_step()?;
             match stmt {
                 Stmt::Bind { name, value } => {
-                    let evaluated = self.eval_expr(value)?;
-                    self.bindings.insert(name.clone(), evaluated.clone());
-                    last = evaluated;
+                    if !self.bindings.contains_key(name)
+                        && self.bindings.len() >= MAX_SESSION_BINDINGS
+                    {
+                        return Err(EvalError::ResourceLimitExceeded {
+                            reason: format!(
+                                "session variable count exceeded max ({MAX_SESSION_BINDINGS})"
+                            ),
+                        });
+                    }
+                    let (evaluated, metrics) = self.eval_expr(value)?;
+                    self.budget.check_value_metrics(metrics)?;
+                    if index == last_index {
+                        self.budget.charge_metrics(metrics)?;
+                        self.bindings.insert(name.clone(), evaluated.clone());
+                        self.binding_metrics.insert(name.clone(), metrics);
+                        last = evaluated;
+                    } else {
+                        self.bindings.insert(name.clone(), evaluated);
+                        self.binding_metrics.insert(name.clone(), metrics);
+                    }
                 }
                 Stmt::Expr(expr) => {
-                    last = self.eval_expr(expr)?;
+                    let (evaluated, _metrics) = self.eval_expr(expr)?;
+                    last = evaluated;
                 }
             }
         }
@@ -67,18 +100,58 @@ impl<'ctx> Evaluator<'ctx> {
         Ok(())
     }
 
-    fn eval_expr(&mut self, expr: &Expr) -> Result<ExprValue, EvalError> {
+    fn eval_expr(&mut self, expr: &Expr) -> Result<(ExprValue, ValueMetrics), EvalError> {
         self.tick_step()?;
+        let next_depth = self.eval_depth.saturating_add(1);
+        if next_depth > self.max_eval_depth {
+            return Err(EvalError::ResourceLimitExceeded {
+                reason: format!(
+                    "expression evaluation recursion exceeded max depth ({})",
+                    self.max_eval_depth
+                ),
+            });
+        }
+        self.eval_depth = next_depth;
+        let result = self.eval_expr_inner(expr);
+        self.eval_depth = self.eval_depth.saturating_sub(1);
+        result
+    }
+
+    fn eval_expr_inner(&mut self, expr: &Expr) -> Result<(ExprValue, ValueMetrics), EvalError> {
         match expr {
-            Expr::Null => Ok(ExprValue::Null),
-            Expr::Bool(flag) => Ok(ExprValue::Bool(*flag)),
-            Expr::Int(num) => Ok(ExprValue::Int(*num)),
-            Expr::Float(num) => Ok(ExprValue::Float(*num)),
-            Expr::String(text) => Ok(ExprValue::String(text.clone())),
+            Expr::Null => Ok((ExprValue::Null, self.budget.charge_scalar()?)),
+            Expr::Bool(flag) => Ok((ExprValue::Bool(*flag), self.budget.charge_scalar()?)),
+            Expr::Int(num) => Ok((ExprValue::Int(*num), self.budget.charge_scalar()?)),
+            Expr::Float(num) => Ok((ExprValue::Float(*num), self.budget.charge_scalar()?)),
+            Expr::String(text) => {
+                if text.len() > self.limits.expr_max_string_bytes {
+                    return Err(EvalError::ResourceLimitExceeded {
+                        reason: format!(
+                            "string length {} exceeds max {}",
+                            text.len(),
+                            self.limits.expr_max_string_bytes
+                        ),
+                    });
+                }
+                let metrics = self.budget.charge_string(text.len())?;
+                Ok((ExprValue::String(text.clone()), metrics))
+            }
             Expr::Ident(name) => {
-                self.bindings.get(name).cloned().ok_or_else(|| {
+                let metrics = if let Some(cached) = self.binding_metrics.get(name) {
+                    *cached
+                } else {
+                    let existing = self.bindings.get(name).ok_or_else(|| {
+                        EvalError::ExpressionError(format!("undefined variable '{name}'"))
+                    })?;
+                    ValueMetrics::measure(existing, self.budget.max_depth())?
+                };
+                // Charge full deep-clone cost BEFORE calling `.clone()` so exponential doubling
+                // (`let x = [x, x]`) fails closed without allocating gigabytes.
+                self.budget.charge_metrics(metrics)?;
+                let cloned = self.bindings.get(name).cloned().ok_or_else(|| {
                     EvalError::ExpressionError(format!("undefined variable '{name}'"))
-                })
+                })?;
+                Ok((cloned, metrics))
             }
             Expr::Array(items) => {
                 if items.len() > self.limits.expr_max_collection_len {
@@ -90,11 +163,36 @@ impl<'ctx> Evaluator<'ctx> {
                         ),
                     });
                 }
+                let container = self.budget.charge_scalar()?;
+                let mut total_nodes = container.nodes;
+                let mut total_bytes = container.bytes;
+                let mut max_child_depth: usize = 0;
                 let mut evaluated = Vec::with_capacity(items.len());
                 for item in items {
-                    evaluated.push(self.eval_expr(item)?);
+                    let (val, child_metrics) = self.eval_expr(item)?;
+                    total_nodes = total_nodes.saturating_add(child_metrics.nodes);
+                    total_bytes = total_bytes.saturating_add(child_metrics.bytes);
+                    max_child_depth = max_child_depth.max(child_metrics.depth);
+                    let current_depth = max_child_depth.saturating_add(1);
+                    self.budget.check_value_metrics(ValueMetrics {
+                        nodes: total_nodes,
+                        bytes: total_bytes,
+                        depth: current_depth,
+                    })?;
+                    evaluated.push(val);
                 }
-                Ok(ExprValue::Array(evaluated))
+                let depth = if evaluated.is_empty() {
+                    1
+                } else {
+                    max_child_depth.saturating_add(1)
+                };
+                let metrics = ValueMetrics {
+                    nodes: total_nodes,
+                    bytes: total_bytes,
+                    depth,
+                };
+                self.budget.check_value_metrics(metrics)?;
+                Ok((ExprValue::Array(evaluated), metrics))
             }
             Expr::Object(entries) => {
                 if entries.len() > self.limits.expr_max_collection_len {
@@ -106,16 +204,55 @@ impl<'ctx> Evaluator<'ctx> {
                         ),
                     });
                 }
+                let container = self.budget.charge_scalar()?;
                 let mut evaluated = BTreeMap::new();
+                let mut entry_metrics: BTreeMap<String, ValueMetrics> = BTreeMap::new();
                 for (key, value_expr) in entries {
-                    let val = self.eval_expr(value_expr)?;
+                    if key.len() > self.limits.expr_max_string_bytes {
+                        return Err(EvalError::ResourceLimitExceeded {
+                            reason: format!(
+                                "object key length {} exceeds max {}",
+                                key.len(),
+                                self.limits.expr_max_string_bytes
+                            ),
+                        });
+                    }
+                    self.budget.charge_map_key(key.len())?;
+                    let (val, child_metrics) = self.eval_expr(value_expr)?;
+                    self.budget
+                        .check_depth(child_metrics.depth.saturating_add(1))?;
                     evaluated.insert(key.clone(), val);
+                    entry_metrics.insert(key.clone(), child_metrics);
                 }
-                Ok(ExprValue::Object(evaluated))
+                let mut total_nodes = container.nodes;
+                let mut total_bytes = container.bytes;
+                let mut max_child_depth: usize = 0;
+                for (key, child_metrics) in &entry_metrics {
+                    total_nodes = total_nodes.saturating_add(child_metrics.nodes);
+                    total_bytes = total_bytes
+                        .saturating_add(24)
+                        .saturating_add(key.len())
+                        .saturating_add(child_metrics.bytes);
+                    max_child_depth = max_child_depth.max(child_metrics.depth);
+                }
+                let depth = if evaluated.is_empty() {
+                    1
+                } else {
+                    max_child_depth.saturating_add(1)
+                };
+                let metrics = ValueMetrics {
+                    nodes: total_nodes,
+                    bytes: total_bytes,
+                    depth,
+                };
+                self.budget.check_value_metrics(metrics)?;
+                Ok((ExprValue::Object(evaluated), metrics))
             }
             Expr::Unary { op, operand } => {
-                let value = self.eval_expr(operand)?;
-                eval_unary(*op, &value)
+                let (value, _operand_metrics) = self.eval_expr(operand)?;
+                let out = eval_unary(*op, &value)?;
+                let metrics = self.budget.charge_scalar()?;
+                Ok((out, metrics))
             }
             Expr::Binary { op, left, right } => self.eval_binary(*op, left, right),
             Expr::Conditional {
@@ -123,7 +260,7 @@ impl<'ctx> Evaluator<'ctx> {
                 then_branch,
                 else_branch,
             } => {
-                let cond = self.eval_expr(condition)?;
+                let (cond, _cond_metrics) = self.eval_expr(condition)?;
                 if cond.is_truthy() {
                     self.eval_expr(then_branch)
                 } else {
@@ -131,10 +268,12 @@ impl<'ctx> Evaluator<'ctx> {
                 }
             }
             Expr::Member { target, field } => {
-                let base = self.eval_expr(target)?;
+                let (base, _base_metrics) = self.eval_expr(target)?;
                 match base {
-                    ExprValue::Object(map) => {
-                        Ok(map.get(field).cloned().unwrap_or(ExprValue::Null))
+                    ExprValue::Object(mut map) => {
+                        let val = map.remove(field).unwrap_or(ExprValue::Null);
+                        let metrics = ValueMetrics::measure(&val, self.budget.max_depth())?;
+                        Ok((val, metrics))
                     }
                     other => Err(EvalError::ExpressionError(format!(
                         "cannot access property '.{field}' on value of type {}",
@@ -143,9 +282,9 @@ impl<'ctx> Evaluator<'ctx> {
                 }
             }
             Expr::Index { target, index } => {
-                let base = self.eval_expr(target)?;
-                let idx = self.eval_expr(index)?;
-                eval_index(&base, &idx)
+                let (base, _base_metrics) = self.eval_expr(target)?;
+                let (idx, _idx_metrics) = self.eval_expr(index)?;
+                eval_index(base, &idx, self.budget)
             }
             Expr::Call { callee, args } => {
                 let mut evaluated_args = Vec::with_capacity(args.len());
@@ -158,6 +297,7 @@ impl<'ctx> Evaluator<'ctx> {
                     self.stdout,
                     self.workspace_dir,
                     self.limits,
+                    self.budget,
                 )
             }
         }
@@ -168,46 +308,61 @@ impl<'ctx> Evaluator<'ctx> {
         op: BinaryOp,
         left_expr: &Expr,
         right_expr: &Expr,
-    ) -> Result<ExprValue, EvalError> {
+    ) -> Result<(ExprValue, ValueMetrics), EvalError> {
         // Short-circuit logical operators.
         if op == BinaryOp::And {
-            let lhs = self.eval_expr(left_expr)?;
+            let (lhs, lhs_metrics) = self.eval_expr(left_expr)?;
             if !lhs.is_truthy() {
-                return Ok(lhs);
+                return Ok((lhs, lhs_metrics));
             }
             return self.eval_expr(right_expr);
         }
         if op == BinaryOp::Or {
-            let lhs = self.eval_expr(left_expr)?;
+            let (lhs, lhs_metrics) = self.eval_expr(left_expr)?;
             if lhs.is_truthy() {
-                return Ok(lhs);
+                return Ok((lhs, lhs_metrics));
             }
             return self.eval_expr(right_expr);
         }
 
-        let lhs = self.eval_expr(left_expr)?;
-        let rhs = self.eval_expr(right_expr)?;
+        let (lhs, lhs_metrics) = self.eval_expr(left_expr)?;
+        let (rhs, rhs_metrics) = self.eval_expr(right_expr)?;
         match op {
-            BinaryOp::Add => eval_add(&lhs, &rhs, self.limits),
-            BinaryOp::Sub => eval_sub(&lhs, &rhs),
-            BinaryOp::Mul => eval_mul(&lhs, &rhs, self.limits),
-            BinaryOp::Div => eval_div(&lhs, &rhs),
-            BinaryOp::FloorDiv => eval_floor_div(&lhs, &rhs),
-            BinaryOp::Rem => eval_rem(&lhs, &rhs),
-            BinaryOp::Pow => eval_pow(&lhs, &rhs),
-            BinaryOp::Eq => Ok(ExprValue::Bool(values_equal(&lhs, &rhs))),
-            BinaryOp::Ne => Ok(ExprValue::Bool(!values_equal(&lhs, &rhs))),
-            BinaryOp::Lt => Ok(ExprValue::Bool(
-                compare_values(&lhs, &rhs)? == Ordering::Less,
+            BinaryOp::Add => eval_add(
+                (lhs, lhs_metrics),
+                (rhs, rhs_metrics),
+                self.limits,
+                self.budget,
+            ),
+            BinaryOp::Sub => Ok((eval_sub(&lhs, &rhs)?, self.budget.charge_scalar()?)),
+            BinaryOp::Mul => eval_mul(&lhs, &rhs, self.limits, self.budget),
+            BinaryOp::Div => Ok((eval_div(&lhs, &rhs)?, self.budget.charge_scalar()?)),
+            BinaryOp::FloorDiv => Ok((eval_floor_div(&lhs, &rhs)?, self.budget.charge_scalar()?)),
+            BinaryOp::Rem => Ok((eval_rem(&lhs, &rhs)?, self.budget.charge_scalar()?)),
+            BinaryOp::Pow => Ok((eval_pow(&lhs, &rhs)?, self.budget.charge_scalar()?)),
+            BinaryOp::Eq => Ok((
+                ExprValue::Bool(values_equal(&lhs, &rhs)),
+                self.budget.charge_scalar()?,
             )),
-            BinaryOp::Le => Ok(ExprValue::Bool(
-                compare_values(&lhs, &rhs)? != Ordering::Greater,
+            BinaryOp::Ne => Ok((
+                ExprValue::Bool(!values_equal(&lhs, &rhs)),
+                self.budget.charge_scalar()?,
             )),
-            BinaryOp::Gt => Ok(ExprValue::Bool(
-                compare_values(&lhs, &rhs)? == Ordering::Greater,
+            BinaryOp::Lt => Ok((
+                ExprValue::Bool(compare_values(&lhs, &rhs)? == Ordering::Less),
+                self.budget.charge_scalar()?,
             )),
-            BinaryOp::Ge => Ok(ExprValue::Bool(
-                compare_values(&lhs, &rhs)? != Ordering::Less,
+            BinaryOp::Le => Ok((
+                ExprValue::Bool(compare_values(&lhs, &rhs)? != Ordering::Greater),
+                self.budget.charge_scalar()?,
+            )),
+            BinaryOp::Gt => Ok((
+                ExprValue::Bool(compare_values(&lhs, &rhs)? == Ordering::Greater),
+                self.budget.charge_scalar()?,
+            )),
+            BinaryOp::Ge => Ok((
+                ExprValue::Bool(compare_values(&lhs, &rhs)? != Ordering::Less),
+                self.budget.charge_scalar()?,
             )),
             BinaryOp::And | BinaryOp::Or => Err(EvalError::ExpressionError(
                 "unexpected logical operator dispatch".to_owned(),
@@ -240,15 +395,30 @@ fn eval_unary(op: UnaryOp, value: &ExprValue) -> Result<ExprValue, EvalError> {
     }
 }
 
-fn eval_add(lhs: &ExprValue, rhs: &ExprValue, limits: &EvalLimits) -> Result<ExprValue, EvalError> {
+fn eval_add(
+    (lhs, lhs_metrics): (ExprValue, ValueMetrics),
+    (rhs, rhs_metrics): (ExprValue, ValueMetrics),
+    limits: &EvalLimits,
+    budget: &mut ValueBudget,
+) -> Result<(ExprValue, ValueMetrics), EvalError> {
     match (lhs, rhs) {
-        (ExprValue::Int(left), ExprValue::Int(right)) => left
-            .checked_add(*right)
-            .map(ExprValue::Int)
-            .ok_or_else(|| EvalError::ExpressionError("integer addition overflow".to_owned())),
-        (ExprValue::Float(left), ExprValue::Float(right)) => checked_float(left + right),
-        (ExprValue::Int(left), ExprValue::Float(right)) => checked_float(int_to_f64(*left) + right),
-        (ExprValue::Float(left), ExprValue::Int(right)) => checked_float(left + int_to_f64(*right)),
+        (ExprValue::Int(left), ExprValue::Int(right)) => {
+            let sum = left.checked_add(right).ok_or_else(|| {
+                EvalError::ExpressionError("integer addition overflow".to_owned())
+            })?;
+            Ok((ExprValue::Int(sum), budget.charge_scalar()?))
+        }
+        (ExprValue::Float(left), ExprValue::Float(right)) => {
+            Ok((checked_float(left + right)?, budget.charge_scalar()?))
+        }
+        (ExprValue::Int(left), ExprValue::Float(right)) => Ok((
+            checked_float(int_to_f64(left) + right)?,
+            budget.charge_scalar()?,
+        )),
+        (ExprValue::Float(left), ExprValue::Int(right)) => Ok((
+            checked_float(left + int_to_f64(right))?,
+            budget.charge_scalar()?,
+        )),
         (ExprValue::String(left), ExprValue::String(right)) => {
             let total = left.len().saturating_add(right.len());
             if total > limits.expr_max_string_bytes {
@@ -259,25 +429,41 @@ fn eval_add(lhs: &ExprValue, rhs: &ExprValue, limits: &EvalLimits) -> Result<Exp
                     ),
                 });
             }
+            let metrics = budget.charge_string(total)?;
             let mut out = String::with_capacity(total);
-            out.push_str(left);
-            out.push_str(right);
-            Ok(ExprValue::String(out))
+            out.push_str(&left);
+            out.push_str(&right);
+            Ok((ExprValue::String(out), metrics))
         }
-        (ExprValue::Array(left), ExprValue::Array(right)) => {
-            let total = left.len().saturating_add(right.len());
-            if total > limits.expr_max_collection_len {
+        (ExprValue::Array(mut left), ExprValue::Array(right)) => {
+            let total_len = left.len().saturating_add(right.len());
+            if total_len > limits.expr_max_collection_len {
                 return Err(EvalError::ResourceLimitExceeded {
                     reason: format!(
-                        "concatenated array length {total} exceeds max {}",
+                        "concatenated array length {total_len} exceeds max {}",
                         limits.expr_max_collection_len
                     ),
                 });
             }
-            let mut out = Vec::with_capacity(total);
-            out.extend(left.iter().cloned());
-            out.extend(right.iter().cloned());
-            Ok(ExprValue::Array(out))
+            let container = budget.charge_scalar()?;
+            let combined_nodes = lhs_metrics
+                .nodes
+                .saturating_add(rhs_metrics.nodes)
+                .saturating_sub(1);
+            let combined_bytes = lhs_metrics
+                .bytes
+                .saturating_add(rhs_metrics.bytes)
+                .saturating_sub(container.bytes);
+            let combined_depth = lhs_metrics.depth.max(rhs_metrics.depth).max(1);
+            let metrics = ValueMetrics {
+                nodes: combined_nodes,
+                bytes: combined_bytes,
+                depth: combined_depth,
+            };
+            budget.check_value_metrics(metrics)?;
+            left.reserve(right.len());
+            left.extend(right);
+            Ok((ExprValue::Array(left), metrics))
         }
         (left, right) => Err(EvalError::ExpressionError(format!(
             "cannot add {} and {}",
@@ -304,20 +490,35 @@ fn eval_sub(lhs: &ExprValue, rhs: &ExprValue) -> Result<ExprValue, EvalError> {
     }
 }
 
-fn eval_mul(lhs: &ExprValue, rhs: &ExprValue, limits: &EvalLimits) -> Result<ExprValue, EvalError> {
+fn eval_mul(
+    lhs: &ExprValue,
+    rhs: &ExprValue,
+    limits: &EvalLimits,
+    budget: &mut ValueBudget,
+) -> Result<(ExprValue, ValueMetrics), EvalError> {
     match (lhs, rhs) {
         (ExprValue::Int(left), ExprValue::Int(right)) => {
-            left.checked_mul(*right).map(ExprValue::Int).ok_or_else(|| {
+            let product = left.checked_mul(*right).ok_or_else(|| {
                 EvalError::ExpressionError("integer multiplication overflow".to_owned())
-            })
+            })?;
+            Ok((ExprValue::Int(product), budget.charge_scalar()?))
         }
-        (ExprValue::Float(left), ExprValue::Float(right)) => checked_float(left * right),
-        (ExprValue::Int(left), ExprValue::Float(right)) => checked_float(int_to_f64(*left) * right),
-        (ExprValue::Float(left), ExprValue::Int(right)) => checked_float(left * int_to_f64(*right)),
+        (ExprValue::Float(left), ExprValue::Float(right)) => {
+            Ok((checked_float(left * right)?, budget.charge_scalar()?))
+        }
+        (ExprValue::Int(left), ExprValue::Float(right)) => Ok((
+            checked_float(int_to_f64(*left) * right)?,
+            budget.charge_scalar()?,
+        )),
+        (ExprValue::Float(left), ExprValue::Int(right)) => Ok((
+            checked_float(left * int_to_f64(*right))?,
+            budget.charge_scalar()?,
+        )),
         (ExprValue::String(text), ExprValue::Int(count))
         | (ExprValue::Int(count), ExprValue::String(text)) => {
             if *count <= 0 {
-                return Ok(ExprValue::String(String::new()));
+                let metrics = budget.charge_string(0)?;
+                return Ok((ExprValue::String(String::new()), metrics));
             }
             let repeat = usize::try_from(*count).map_err(|_| EvalError::ResourceLimitExceeded {
                 reason: "string repetition count out of bounds".to_owned(),
@@ -336,7 +537,8 @@ fn eval_mul(lhs: &ExprValue, rhs: &ExprValue, limits: &EvalLimits) -> Result<Exp
                     ),
                 });
             }
-            Ok(ExprValue::String(text.repeat(repeat)))
+            let metrics = budget.charge_string(total)?;
+            Ok((ExprValue::String(text.repeat(repeat)), metrics))
         }
         (left, right) => Err(EvalError::ExpressionError(format!(
             "cannot multiply {} and {}",
@@ -434,25 +636,32 @@ fn eval_pow(lhs: &ExprValue, rhs: &ExprValue) -> Result<ExprValue, EvalError> {
     }
 }
 
-fn eval_index(target: &ExprValue, index: &ExprValue) -> Result<ExprValue, EvalError> {
+fn eval_index(
+    target: ExprValue,
+    index: &ExprValue,
+    budget: &mut ValueBudget,
+) -> Result<(ExprValue, ValueMetrics), EvalError> {
     match (target, index) {
-        (ExprValue::Array(items), ExprValue::Int(raw_idx)) => {
+        (ExprValue::Array(mut items), ExprValue::Int(raw_idx)) => {
             let resolved = resolve_sequence_index(*raw_idx, items.len())?;
-            items
-                .get(resolved)
-                .cloned()
-                .ok_or_else(|| EvalError::ExpressionError("array index out of bounds".to_owned()))
+            let item = items.swap_remove(resolved);
+            let metrics = ValueMetrics::measure(&item, budget.max_depth())?;
+            Ok((item, metrics))
         }
-        (ExprValue::Object(map), ExprValue::String(key)) => {
-            Ok(map.get(key).cloned().unwrap_or(ExprValue::Null))
+        (ExprValue::Object(mut map), ExprValue::String(key)) => {
+            let item = map.remove(key).unwrap_or(ExprValue::Null);
+            let metrics = ValueMetrics::measure(&item, budget.max_depth())?;
+            Ok((item, metrics))
         }
         (ExprValue::String(text), ExprValue::Int(raw_idx)) => {
-            let chars: Vec<char> = text.chars().collect();
-            let resolved = resolve_sequence_index(*raw_idx, chars.len())?;
-            chars
-                .get(resolved)
-                .map(|ch| ExprValue::String(ch.to_string()))
-                .ok_or_else(|| EvalError::ExpressionError("string index out of bounds".to_owned()))
+            let char_count = text.chars().count();
+            let resolved = resolve_sequence_index(*raw_idx, char_count)?;
+            let scalar = text.chars().nth(resolved).ok_or_else(|| {
+                EvalError::ExpressionError("string index out of bounds".to_owned())
+            })?;
+            let out = scalar.to_string();
+            let metrics = budget.charge_string(out.len())?;
+            Ok((ExprValue::String(out), metrics))
         }
         (other, idx) => Err(EvalError::ExpressionError(format!(
             "cannot index {} with {}",

@@ -1,11 +1,12 @@
 //! Behavior-named tests for the pure-Rust sandboxed expression evaluator, `EvalTool`,
 //! fallback policy, and `oms-module.toml` manifest compatibility.
 
-use std::{collections::BTreeMap, fs, sync::Arc};
+use std::{collections::BTreeMap, fmt::Write as _, fs, sync::Arc};
 
 use oms_contracts::{
     BranchId, CapabilitySpec, FsConstraints, LogicalCallId, ModuleManifest, ModuleTransport,
-    ResourceHandleId, SchedulingClass, SessionId, ToolInvocation, TrustClass, TurnId,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId, ToolInvocation, TrustClass,
+    TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
@@ -14,8 +15,8 @@ use oms_sdk::{
 use oms_tool_eval::{
     EVAL_PYTHON_PROGRAM_HANDLE, EVAL_TOOL_ID, EvalConfig, EvalError, EvalExecutionStatus,
     EvalKernelManager, EvalLanguage, EvalLimits, EvalRequest, EvalTool, MODULE_ID, MODULE_VERSION,
-    MissingInterpreterPolicy, PUBLISHER_ID, WORKSPACE_ROOT_HANDLE, build_rpc_server,
-    handshake_info, module_manifest_toml,
+    MissingInterpreterPolicy, PUBLISHER_ID, WORKSPACE_ROOT_HANDLE, WorkspaceAccessMode,
+    build_rpc_server, handshake_info, module_manifest_toml,
 };
 use oms_wire::WireLimits;
 use serde_json::json;
@@ -674,4 +675,459 @@ fn embedded_module_manifest_parses_and_matches_rpc_handshake() {
     let workspace = tempfile::tempdir().unwrap();
     let tool = Arc::new(EvalTool::new(EvalConfig::new(workspace.path())).unwrap());
     let _server = build_rpc_server(tool);
+}
+
+#[tokio::test]
+async fn expr_replace_enforces_string_byte_bound_without_preallocation_oom() {
+    let workspace = tempfile::tempdir().unwrap();
+    let manager = EvalKernelManager::new(EvalConfig::new(workspace.path())).unwrap();
+
+    // Classic replace amplification bombs that previously allocated ~4.29 GiB before checking limits.
+    for bomb in [
+        r#"let big = "a" * 65536; replace(big, "", big)"#,
+        r#"let big = "a" * 65536; replace(big, "a", big)"#,
+    ] {
+        let outcome = manager
+            .execute(
+                EvalRequest::new(
+                    SessionId::initial(),
+                    BranchId::initial(),
+                    EvalLanguage::Expr,
+                    bomb,
+                ),
+                CancelSignal::never(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            outcome.is_error(),
+            "expected string limit error for `{bomb}`, got {outcome:?}"
+        );
+    }
+
+    // Valid empty-pattern replacement still matches standard `str::replace` semantics.
+    let valid = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                r#"replace("ab", "", "-")"#,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!valid.is_error(), "{valid:?}");
+    assert_eq!(valid.result, Some(json!("-a-b-")));
+}
+
+#[tokio::test]
+async fn expr_value_doubling_and_deep_container_nesting_respect_memory_and_depth_budgets() {
+    let workspace = tempfile::tempdir().unwrap();
+    let manager = EvalKernelManager::new(EvalConfig::new(workspace.path())).unwrap();
+
+    // 28 doublings of `[val, val]` would allocate 2^28 nodes (>8 GiB) without a value budget.
+    let mut array_bomb = String::from("let acc = [1];\n");
+    for _ in 0..28 {
+        array_bomb.push_str("acc = [acc, acc];\n");
+    }
+    array_bomb.push_str("acc");
+
+    let arr_outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(41),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                array_bomb,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        arr_outcome.is_error(),
+        "expected OOM guard on array doubling"
+    );
+
+    // Object exponential doubling must also fail closed.
+    let mut obj_bomb = String::from("let obj = {\"a\": 1};\n");
+    for _ in 0..28 {
+        obj_bomb.push_str("obj = {\"a\": obj, \"b\": obj};\n");
+    }
+    obj_bomb.push_str("obj");
+
+    let obj_outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(42),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                obj_bomb,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        obj_outcome.is_error(),
+        "expected OOM guard on object doubling"
+    );
+
+    // Repeated single-element wrapping must respect value nesting depth (`expr_max_ast_depth`).
+    let mut depth_bomb = String::from("let nested = [1];\n");
+    for _ in 0..80 {
+        depth_bomb.push_str("nested = [nested];\n");
+    }
+    depth_bomb.push_str("nested");
+
+    let depth_outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(43),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                depth_bomb,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        depth_outcome.is_error(),
+        "expected depth limit error on deeply wrapped arrays"
+    );
+
+    // Large string replication inside an array literal must hit the byte budget before OOM.
+    let repeats = (0..64).map(|_| "big").collect::<Vec<_>>().join(", ");
+    let byte_bomb = format!("let big = \"a\" * 65536;\n[{repeats}]");
+    let byte_outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(44),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                byte_bomb,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(byte_outcome.is_error(), "expected byte budget error");
+}
+
+#[tokio::test]
+async fn expr_to_string_json_stringify_and_unicode_case_enforce_string_byte_bounds() {
+    let workspace = tempfile::tempdir().unwrap();
+    let limits = EvalLimits {
+        expr_max_string_bytes: 64,
+        ..EvalLimits::default()
+    };
+    let manager =
+        EvalKernelManager::new(EvalConfig::new(workspace.path()).with_limits(limits)).unwrap();
+
+    // U+0390 (2 UTF-8 bytes) expands to 6 UTF-8 bytes under `upper()` (3x expansion).
+    let upper_res = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                r#"upper("\u0390" * 20)"#,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        upper_res.is_error(),
+        "upper() must enforce expr_max_string_bytes under Unicode expansion"
+    );
+
+    // U+0130 (2 UTF-8 bytes) expands to 3 UTF-8 bytes under `lower()`.
+    let lower_res = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                r#"lower("\u0130" * 25)"#,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        lower_res.is_error(),
+        "lower() must enforce expr_max_string_bytes under Unicode expansion"
+    );
+
+    // `json_stringify` and `to_string` must fail closed when serialized bytes exceed 64.
+    for expr in [
+        r#"json_stringify(["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd", "eeeeeeeeee", "ffffffffff"])"#,
+        r#"to_string(["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd", "eeeeeeeeee", "ffffffffff"])"#,
+    ] {
+        let res = manager
+            .execute(
+                EvalRequest::new(
+                    SessionId::initial(),
+                    BranchId::initial(),
+                    EvalLanguage::Expr,
+                    expr,
+                ),
+                CancelSignal::never(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.is_error(),
+            "expected bounded string failure for `{expr}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn expr_else_if_chain_enforces_ast_depth_limit() {
+    let workspace = tempfile::tempdir().unwrap();
+    let limits = EvalLimits {
+        expr_max_ast_depth: 8,
+        ..EvalLimits::default()
+    };
+    let manager =
+        EvalKernelManager::new(EvalConfig::new(workspace.path()).with_limits(limits)).unwrap();
+
+    // Short valid `if / else if / else` succeeds.
+    let short_ok = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                "if false { 1 } else if true { 42 } else { 99 }",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!short_ok.is_error(), "{short_ok:?}");
+    assert_eq!(short_ok.result, Some(json!(42)));
+
+    // Deep `else if` chain exceeding `expr_max_ast_depth` fails closed.
+    let mut chain = String::from("if false { 0 }");
+    for idx in 1..=25 {
+        write!(chain, " else if false {{ {idx} }}").unwrap();
+    }
+    chain.push_str(" else { 999 }");
+
+    let deep_res = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                chain,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        deep_res.is_error(),
+        "else-if chain exceeding expr_max_ast_depth must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn eval_tool_enforces_fs_read_for_all_languages_and_non_amplification_for_fs_write() {
+    let workspace = tempfile::tempdir().unwrap();
+    let readonly_tool = EvalTool::new(EvalConfig::new(workspace.path())).unwrap();
+    let root_handle = ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).unwrap();
+    let py_handle = ResourceHandleId::new(EVAL_PYTHON_PROGRAM_HANDLE).unwrap();
+
+    // 1. `expr` with a non-empty grant envelope lacking `FsRead` MUST be denied.
+    let expr_without_fs_read = readonly_tool
+        .execute(
+            make_invocation(
+                1,
+                1,
+                100,
+                json!({"language": "expr", "code": "1 + 1"}),
+                vec![CapabilitySpec::SessionRead {
+                    session_scope: None,
+                }],
+            ),
+            make_tool_ctx(100),
+        )
+        .await;
+    assert!(matches!(
+        expr_without_fs_read,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // 2. Python with ONLY `ProcessSpawn` (missing `FsRead`) MUST be denied.
+    let py_without_fs_read = readonly_tool
+        .execute(
+            make_invocation(
+                1,
+                1,
+                101,
+                json!({"language": "python", "code": "1 + 1"}),
+                vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![py_handle.clone()],
+                    allow_network: false,
+                }],
+            ),
+            make_tool_ctx(101),
+        )
+        .await;
+    assert!(matches!(
+        py_without_fs_read,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // 3. Narrowed `FsRead` (subpath, smaller max_read_bytes, or extension filter) MUST be denied.
+    let narrowed_reads = [
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: Some(RelativeResourcePath::parse("docs").unwrap()),
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(128),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: vec!["md".to_owned()],
+            },
+        },
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: false,
+                allowed_extensions: Vec::new(),
+            },
+        },
+    ];
+    for (idx, narrowed) in narrowed_reads.into_iter().enumerate() {
+        let call_num = 110u64.saturating_add(u64::try_from(idx).unwrap_or(0));
+        let denied = readonly_tool
+            .execute(
+                make_invocation(
+                    1,
+                    1,
+                    call_num,
+                    json!({"language": "expr", "code": "1 + 1"}),
+                    vec![narrowed],
+                ),
+                make_tool_ctx(call_num),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SdkError::CapabilityDenied(_))),
+            "narrowed FsRead case {idx} must be denied"
+        );
+    }
+
+    // 4. Full-workspace `FsRead` derived from `invocation_capabilities` succeeds for `expr`.
+    let expr_args = json!({"language": "expr", "code": "20 + 22"});
+    let expr_caps = readonly_tool.invocation_capabilities(&expr_args).unwrap();
+    let expr_ok = readonly_tool
+        .execute(
+            make_invocation(1, 1, 120, expr_args, expr_caps),
+            make_tool_ctx(120),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expr_ok.details_json["result"], json!(42));
+
+    // 5. ReadWrite Python MUST reject narrowed `FsWrite` (subpath or smaller `max_write_bytes`).
+    let writable_tool = EvalTool::new(
+        EvalConfig::new(workspace.path()).with_workspace_access(WorkspaceAccessMode::ReadWrite),
+    )
+    .unwrap();
+    let full_fs_read = CapabilitySpec::FsRead {
+        root_handle: root_handle.clone(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    };
+    let py_spawn = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![py_handle],
+        allow_network: false,
+    };
+
+    let narrowed_subpath_write = writable_tool
+        .execute(
+            make_invocation(
+                1,
+                1,
+                130,
+                json!({"language": "python", "code": "1 + 1"}),
+                vec![
+                    py_spawn.clone(),
+                    full_fs_read.clone(),
+                    CapabilitySpec::FsWrite {
+                        root_handle: root_handle.clone(),
+                        subpath: Some(RelativeResourcePath::parse("out").unwrap()),
+                        max_write_bytes: None,
+                    },
+                ],
+            ),
+            make_tool_ctx(130),
+        )
+        .await;
+    assert!(
+        matches!(narrowed_subpath_write, Err(SdkError::CapabilityDenied(_))),
+        "subpath-narrowed FsWrite must not amplify to full-workspace ReadWrite"
+    );
+
+    let narrowed_size_write = writable_tool
+        .execute(
+            make_invocation(
+                1,
+                1,
+                131,
+                json!({"language": "python", "code": "1 + 1"}),
+                vec![
+                    py_spawn,
+                    full_fs_read,
+                    CapabilitySpec::FsWrite {
+                        root_handle,
+                        subpath: None,
+                        max_write_bytes: Some(1024),
+                    },
+                ],
+            ),
+            make_tool_ctx(131),
+        )
+        .await;
+    assert!(
+        matches!(narrowed_size_write, Err(SdkError::CapabilityDenied(_))),
+        "max_write_bytes-narrowed FsWrite must not amplify to 16 MiB ReadWrite"
+    );
 }

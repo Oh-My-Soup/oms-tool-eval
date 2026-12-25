@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, FsConstraints, MountMode,
-    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
@@ -159,50 +159,171 @@ impl EvalTool {
             return Ok(());
         }
 
-        let needs_network = self.manager.config().network_access == NetworkAccessMode::Enabled;
-        if language.is_external_subprocess() {
-            let expected_program = match language {
-                EvalLanguage::Python => EVAL_PYTHON_PROGRAM_HANDLE,
-                EvalLanguage::JavaScript => EVAL_NODE_PROGRAM_HANDLE,
-                EvalLanguage::Expr => "",
-            };
-            let spawn_granted = granted.iter().any(|cap| match cap {
-                CapabilitySpec::ProcessSpawn {
-                    allowed_program_handles,
-                    allow_network,
-                } => {
-                    (!needs_network || *allow_network)
-                        && allowed_program_handles
-                            .iter()
-                            .any(|handle| handle.as_str() == expected_program)
-                }
-                _ => false,
-            });
-            if !spawn_granted {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "ProcessSpawn capability for '{expected_program}' was not granted"
-                )));
-            }
-        }
-
-        if self.manager.config().workspace_access == WorkspaceAccessMode::ReadWrite
-            && language.is_external_subprocess()
-        {
-            let write_granted = granted.iter().any(|cap| {
-                matches!(
-                    cap,
-                    CapabilitySpec::FsWrite { root_handle, .. }
-                        if root_handle.as_str() == WORKSPACE_ROOT_HANDLE
-                )
-            });
-            if !write_granted {
-                return Err(SdkError::CapabilityDenied(
-                    "FsWrite capability for workspace-root was not granted".to_owned(),
-                ));
+        let required = self.capabilities_for_language(Some(language))?;
+        for req in &required {
+            let satisfied = granted
+                .iter()
+                .any(|candidate| capability_covers(candidate, req));
+            if !satisfied {
+                return Err(SdkError::CapabilityDenied(describe_missing_capability(req)));
             }
         }
 
         Ok(())
+    }
+}
+
+fn capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec) -> bool {
+    if granted == requested {
+        return true;
+    }
+
+    match (granted, requested) {
+        (
+            CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: g_progs,
+                allow_network: g_net,
+            },
+            CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: r_progs,
+                allow_network: r_net,
+            },
+        ) => (!r_net || *g_net) && r_progs.iter().all(|handle| g_progs.contains(handle)),
+        (
+            CapabilitySpec::FsRead {
+                root_handle: g_root,
+                subpath: g_sub,
+                constraints: g_constraints,
+            },
+            CapabilitySpec::FsRead {
+                root_handle: r_root,
+                subpath: r_sub,
+                constraints: r_constraints,
+            },
+        ) => {
+            if g_root != r_root {
+                return false;
+            }
+            if !subpath_covers(
+                g_sub.as_ref(),
+                r_sub.as_ref(),
+                g_constraints.allow_subdirectories,
+            ) {
+                return false;
+            }
+            if let Some(g_max) = g_constraints.max_read_bytes {
+                match r_constraints.max_read_bytes {
+                    Some(r_max) if r_max <= g_max => {}
+                    _ => return false,
+                }
+            }
+            if r_constraints.allow_list_dir && !g_constraints.allow_list_dir {
+                return false;
+            }
+            if r_constraints.allow_subdirectories && !g_constraints.allow_subdirectories {
+                return false;
+            }
+            if !g_constraints.allowed_extensions.is_empty() {
+                if r_constraints.allowed_extensions.is_empty() {
+                    return false;
+                }
+                for ext in &r_constraints.allowed_extensions {
+                    if !g_constraints
+                        .allowed_extensions
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        (
+            CapabilitySpec::FsWrite {
+                root_handle: g_root,
+                subpath: g_sub,
+                max_write_bytes: g_max,
+            },
+            CapabilitySpec::FsWrite {
+                root_handle: r_root,
+                subpath: r_sub,
+                max_write_bytes: r_max,
+            },
+        ) => {
+            if g_root != r_root {
+                return false;
+            }
+            if !subpath_covers(g_sub.as_ref(), r_sub.as_ref(), true) {
+                return false;
+            }
+            if let Some(limit) = g_max {
+                match r_max {
+                    Some(req_lim) if req_lim <= limit => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn subpath_covers(
+    granted: Option<&RelativeResourcePath>,
+    requested: Option<&RelativeResourcePath>,
+    allow_subdirectories: bool,
+) -> bool {
+    match (granted, requested) {
+        (None, None) => true,
+        (None, Some(req_path)) => allow_subdirectories || req_path.is_root(),
+        (Some(grant_path), None) => grant_path.is_root(),
+        (Some(grant_path), Some(req_path)) => {
+            if grant_path.is_root() {
+                return allow_subdirectories || req_path.is_root();
+            }
+            if grant_path == req_path {
+                return true;
+            }
+            if !allow_subdirectories {
+                return false;
+            }
+            req_path
+                .as_str()
+                .strip_prefix(grant_path.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
+}
+
+fn describe_missing_capability(required: &CapabilitySpec) -> String {
+    match required {
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles,
+            allow_network,
+        } => {
+            let handles = allowed_program_handles
+                .iter()
+                .map(ResourceHandleId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "ProcessSpawn capability for [{handles}] (allow_network={allow_network}) was not granted"
+            )
+        }
+        CapabilitySpec::FsRead { root_handle, .. } => format!(
+            "FsRead capability covering full workspace '{}' was not granted or is too narrow",
+            root_handle.as_str()
+        ),
+        CapabilitySpec::FsWrite {
+            root_handle,
+            max_write_bytes,
+            ..
+        } => format!(
+            "FsWrite capability covering full workspace '{}' (max_write_bytes={max_write_bytes:?}) was not granted or is too narrow",
+            root_handle.as_str()
+        ),
+        other => format!("required capability {other:?} was not granted"),
     }
 }
 

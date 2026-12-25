@@ -11,7 +11,9 @@
 //!   [`oms_platform_fs_safe::ConfinedRoot`].
 //! - Strict bounds on AST depth, evaluation steps, string byte length, and collection length.
 
+mod budget;
 mod builtins;
+mod collections;
 mod eval;
 mod lexer;
 mod parser;
@@ -20,6 +22,7 @@ use std::{collections::BTreeMap, fmt, path::Path};
 
 use serde_json::{Map, Number, Value};
 
+use self::budget::{HARD_JSON_RECURSION_DEPTH, ValueBudget, ValueMetrics};
 use crate::{error::EvalError, output::BoundedOutputBuffer, types::EvalLimits};
 
 /// Maximum number of persistent variables stored in one pure-Rust expression session.
@@ -64,16 +67,19 @@ impl ExprValue {
         }
     }
 
-    /// Convert from [`serde_json::Value`] while enforcing collection and string bounds.
+    /// Convert from [`serde_json::Value`] while enforcing collection, string, depth, and memory bounds.
     pub fn from_json(value: &Value, limits: &EvalLimits) -> Result<Self, EvalError> {
-        Self::from_json_with_depth(value, limits, 0)
+        let mut budget = ValueBudget::new(limits);
+        let (converted, _metrics) = Self::from_json_bounded(value, limits, &mut budget, 0)?;
+        Ok(converted)
     }
 
-    fn from_json_with_depth(
+    pub(in crate::expr) fn from_json_bounded(
         value: &Value,
         limits: &EvalLimits,
+        budget: &mut ValueBudget,
         depth: usize,
-    ) -> Result<Self, EvalError> {
+    ) -> Result<(Self, ValueMetrics), EvalError> {
         if depth > limits.expr_max_ast_depth {
             return Err(EvalError::ResourceLimitExceeded {
                 reason: format!(
@@ -84,14 +90,14 @@ impl ExprValue {
         }
         let next_depth = depth.saturating_add(1);
         match value {
-            Value::Null => Ok(Self::Null),
-            Value::Bool(flag) => Ok(Self::Bool(*flag)),
+            Value::Null => Ok((Self::Null, budget.charge_scalar()?)),
+            Value::Bool(flag) => Ok((Self::Bool(*flag), budget.charge_scalar()?)),
             Value::Number(num) => {
                 if let Some(int_val) = num.as_i64() {
-                    Ok(Self::Int(int_val))
+                    Ok((Self::Int(int_val), budget.charge_scalar()?))
                 } else if let Some(float_val) = num.as_f64() {
                     if float_val.is_finite() {
-                        Ok(Self::Float(float_val))
+                        Ok((Self::Float(float_val), budget.charge_scalar()?))
                     } else {
                         Err(EvalError::ExpressionError(
                             "non-finite floating point value is not supported".to_owned(),
@@ -113,7 +119,8 @@ impl ExprValue {
                         ),
                     });
                 }
-                Ok(Self::String(text.clone()))
+                let metrics = budget.charge_string(text.len())?;
+                Ok((Self::String(text.clone()), metrics))
             }
             Value::Array(items) => {
                 if items.len() > limits.expr_max_collection_len {
@@ -125,11 +132,31 @@ impl ExprValue {
                         ),
                     });
                 }
+                let container = budget.charge_scalar()?;
+                let mut total_nodes = container.nodes;
+                let mut total_bytes = container.bytes;
+                let mut max_child_depth: usize = 0;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(Self::from_json_with_depth(item, limits, next_depth)?);
+                    let (val, child_metrics) =
+                        Self::from_json_bounded(item, limits, budget, next_depth)?;
+                    total_nodes = total_nodes.saturating_add(child_metrics.nodes);
+                    total_bytes = total_bytes.saturating_add(child_metrics.bytes);
+                    max_child_depth = max_child_depth.max(child_metrics.depth);
+                    out.push(val);
                 }
-                Ok(Self::Array(out))
+                let container_depth = if out.is_empty() {
+                    1
+                } else {
+                    max_child_depth.saturating_add(1)
+                };
+                let metrics = ValueMetrics {
+                    nodes: total_nodes,
+                    bytes: total_bytes,
+                    depth: container_depth,
+                };
+                budget.check_value_metrics(metrics)?;
+                Ok((Self::Array(out), metrics))
             }
             Value::Object(entries) => {
                 if entries.len() > limits.expr_max_collection_len {
@@ -141,20 +168,60 @@ impl ExprValue {
                         ),
                     });
                 }
+                let container = budget.charge_scalar()?;
+                let mut total_nodes = container.nodes;
+                let mut total_bytes = container.bytes;
+                let mut max_child_depth: usize = 0;
                 let mut out = BTreeMap::new();
                 for (key, val) in entries {
-                    out.insert(
-                        key.clone(),
-                        Self::from_json_with_depth(val, limits, next_depth)?,
-                    );
+                    if key.len() > limits.expr_max_string_bytes {
+                        return Err(EvalError::ResourceLimitExceeded {
+                            reason: format!(
+                                "object key length {} exceeds max {}",
+                                key.len(),
+                                limits.expr_max_string_bytes
+                            ),
+                        });
+                    }
+                    budget.charge_map_key(key.len())?;
+                    let (converted, child_metrics) =
+                        Self::from_json_bounded(val, limits, budget, next_depth)?;
+                    total_nodes = total_nodes.saturating_add(child_metrics.nodes);
+                    total_bytes = total_bytes
+                        .saturating_add(24)
+                        .saturating_add(key.len())
+                        .saturating_add(child_metrics.bytes);
+                    max_child_depth = max_child_depth.max(child_metrics.depth);
+                    out.insert(key.clone(), converted);
                 }
-                Ok(Self::Object(out))
+                let container_depth = if out.is_empty() {
+                    1
+                } else {
+                    max_child_depth.saturating_add(1)
+                };
+                let metrics = ValueMetrics {
+                    nodes: total_nodes,
+                    bytes: total_bytes,
+                    depth: container_depth,
+                };
+                budget.check_value_metrics(metrics)?;
+                Ok((Self::Object(out), metrics))
             }
         }
     }
 
-    /// Convert into [`serde_json::Value`], failing closed on non-finite floats.
+    /// Convert into [`serde_json::Value`], failing closed on non-finite floats or excessive nesting.
     pub fn to_json(&self) -> Result<Value, EvalError> {
+        self.to_json_with_depth(0, HARD_JSON_RECURSION_DEPTH)
+    }
+
+    fn to_json_with_depth(&self, depth: usize, max_depth: usize) -> Result<Value, EvalError> {
+        if depth > max_depth {
+            return Err(EvalError::ResourceLimitExceeded {
+                reason: format!("JSON serialization depth exceeded max ({max_depth})"),
+            });
+        }
+        let next_depth = depth.saturating_add(1);
         match self {
             Self::Null => Ok(Value::Null),
             Self::Bool(flag) => Ok(Value::Bool(*flag)),
@@ -168,14 +235,14 @@ impl ExprValue {
             Self::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(item.to_json()?);
+                    out.push(item.to_json_with_depth(next_depth, max_depth)?);
                 }
                 Ok(Value::Array(out))
             }
             Self::Object(entries) => {
                 let mut out = Map::with_capacity(entries.len());
                 for (key, val) in entries {
-                    out.insert(key.clone(), val.to_json()?);
+                    out.insert(key.clone(), val.to_json_with_depth(next_depth, max_depth)?);
                 }
                 Ok(Value::Object(out))
             }
@@ -188,6 +255,14 @@ impl ExprValue {
             Self::String(text) => text.clone(),
             other => other.to_string(),
         }
+    }
+
+    /// Render a bounded human-readable representation without allocating past `max_bytes`.
+    pub(crate) fn display_text_bounded(&self, max_bytes: usize, max_depth: usize) -> String {
+        let mut buffer = BoundedOutputBuffer::new(max_bytes);
+        budget::write_display_to_output_buffer(self, &mut buffer, max_depth);
+        let (text, _truncated) = buffer.into_parts();
+        text
     }
 }
 
@@ -282,21 +357,72 @@ pub fn evaluate_expression_cell(
 
     // Work on a cloned binding snapshot so failed cells never corrupt persistent session state.
     let mut working_bindings = session.bindings.clone();
+    let mut cell_budget = ValueBudget::new(limits);
+    let mut binding_metrics = BTreeMap::new();
+    for (name, existing_val) in &working_bindings {
+        let metrics = ValueMetrics::measure(existing_val, limits.expr_max_ast_depth)?;
+        binding_metrics.insert(name.clone(), metrics);
+    }
+
     if let Some(inputs) = extra_bindings {
-        let mut input_obj = BTreeMap::new();
-        for (key, json_val) in inputs {
-            let expr_val = ExprValue::from_json(json_val, limits)?;
-            input_obj.insert(key.clone(), expr_val.clone());
-            if !key.starts_with('_') {
-                working_bindings.insert(key.clone(), expr_val);
-            }
+        if inputs.len() > limits.expr_max_collection_len {
+            return Err(EvalError::ResourceLimitExceeded {
+                reason: format!(
+                    "bindings key count {} exceeds max {}",
+                    inputs.len(),
+                    limits.expr_max_collection_len
+                ),
+            });
         }
+        let mut input_obj = BTreeMap::new();
+        let mut input_nodes: usize = 1;
+        let mut input_bytes: usize = 32;
+        let mut input_max_depth: usize = 0;
+        for (key, json_val) in inputs {
+            if key.len() > limits.expr_max_string_bytes {
+                return Err(EvalError::ResourceLimitExceeded {
+                    reason: format!(
+                        "binding name length {} exceeds max {}",
+                        key.len(),
+                        limits.expr_max_string_bytes
+                    ),
+                });
+            }
+            let (expr_val, val_metrics) =
+                ExprValue::from_json_bounded(json_val, limits, &mut cell_budget, 0)?;
+            if !key.starts_with('_') {
+                cell_budget.charge_metrics(val_metrics)?;
+                working_bindings.insert(key.clone(), expr_val.clone());
+                binding_metrics.insert(key.clone(), val_metrics);
+            }
+            cell_budget.charge_map_key(key.len())?;
+            input_nodes = input_nodes.saturating_add(val_metrics.nodes);
+            input_bytes = input_bytes
+                .saturating_add(24)
+                .saturating_add(key.len())
+                .saturating_add(val_metrics.bytes);
+            input_max_depth = input_max_depth.max(val_metrics.depth);
+            input_obj.insert(key.clone(), expr_val);
+        }
+        let input_metrics = ValueMetrics {
+            nodes: input_nodes,
+            bytes: input_bytes,
+            depth: if input_obj.is_empty() {
+                1
+            } else {
+                input_max_depth.saturating_add(1)
+            },
+        };
+        cell_budget.check_value_metrics(input_metrics)?;
         working_bindings.insert("oms_input".to_owned(), ExprValue::Object(input_obj));
+        binding_metrics.insert("oms_input".to_owned(), input_metrics);
     }
 
     let mut stdout_buf = BoundedOutputBuffer::new(max_output_bytes);
     let mut evaluator = eval::Evaluator::new(
         &mut working_bindings,
+        &mut binding_metrics,
+        &mut cell_budget,
         &mut stdout_buf,
         workspace_dir,
         limits,
@@ -311,6 +437,11 @@ pub fn evaluate_expression_cell(
             ),
         });
     }
+    cell_budget.check_session_totals(
+        binding_metrics
+            .iter()
+            .map(|(name, metrics)| (name.len(), *metrics)),
+    )?;
 
     session.bindings = working_bindings;
     session.execution_count = session.execution_count.saturating_add(1);

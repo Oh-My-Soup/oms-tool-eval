@@ -24,8 +24,15 @@ impl BoundedOutputBuffer {
     }
 
     /// Append a UTF-8 text chunk, truncating cleanly on a character boundary if the cap is reached.
+    ///
+    /// Once truncated, all subsequent chunks are dropped so the captured output remains a true
+    /// contiguous prefix rather than splicing smaller later chunks after a skipped multi-byte char.
     pub fn push_str(&mut self, chunk: &str) {
         if chunk.is_empty() {
+            return;
+        }
+        if self.truncated {
+            self.dropped_bytes = self.dropped_bytes.saturating_add(chunk.len());
             return;
         }
         let remaining = self.max_bytes.saturating_sub(self.content.len());
@@ -69,7 +76,11 @@ impl BoundedOutputBuffer {
 
     /// Remaining byte budget before truncation occurs.
     pub fn remaining_bytes(&self) -> usize {
-        self.max_bytes.saturating_sub(self.content.len())
+        if self.truncated {
+            0
+        } else {
+            self.max_bytes.saturating_sub(self.content.len())
+        }
     }
 
     /// Whether any content was dropped to stay within `max_bytes`.

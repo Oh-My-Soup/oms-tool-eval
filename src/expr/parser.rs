@@ -190,7 +190,10 @@ impl Parser<'_> {
             self.expect_kind(&TokenKind::Else)?;
             self.skip_newlines();
             let else_branch = if matches!(self.peek_kind(), TokenKind::If) {
-                self.parse_conditional()?
+                self.enter_depth()?;
+                let branch = self.parse_conditional();
+                self.leave_depth();
+                branch?
             } else {
                 self.expect_kind(&TokenKind::LBrace)?;
                 self.skip_newlines();
