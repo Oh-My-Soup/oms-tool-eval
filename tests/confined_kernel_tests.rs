@@ -10,11 +10,12 @@ use std::{fs, sync::Arc, time::Duration};
 
 use oms_contracts::{BranchId, LogicalCallId, SessionId, ToolInvocation, TurnId};
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, Tool, ToolExecutionContext,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
+    ToolExecutionContext,
 };
 use oms_tool_eval::{
     EVAL_TOOL_ID, EvalConfig, EvalError, EvalExecutionStatus, EvalKernelManager, EvalLanguage,
-    EvalRequest, EvalTool,
+    EvalRequest, EvalTool, WorkspaceAccessMode,
 };
 use serde_json::json;
 
@@ -829,20 +830,22 @@ async fn eval_tool_executes_persistent_python_kernel_through_sdk_trait() {
         earlier_settled: EarlierSettled::default(),
     };
 
+    let first_args = json!({
+        "language": "py",
+        "code": "items = [1, 2, 3]\nsum(items)"
+    });
+    let first_caps = tool.invocation_capabilities(&first_args).unwrap();
     let first = tool
         .execute(
             ToolInvocation {
                 logical_call_id: LogicalCallId::new(1),
                 tool_id: EVAL_TOOL_ID.to_owned(),
-                arguments_json: json!({
-                    "language": "py",
-                    "code": "items = [1, 2, 3]\nsum(items)"
-                }),
+                arguments_json: first_args,
                 session_id: SessionId::new(9),
                 branch_id: BranchId::new(1),
                 turn_id: TurnId::initial(),
                 binding: None,
-                granted_capabilities: Vec::new(),
+                granted_capabilities: first_caps,
             },
             ctx(1),
         )
@@ -851,20 +854,22 @@ async fn eval_tool_executes_persistent_python_kernel_through_sdk_trait() {
     assert!(!first.is_error, "{first:?}");
     assert_eq!(first.details_json["result"], json!(6));
 
+    let second_args = json!({
+        "language": "python",
+        "code": "items.append(4)\nsum(items)"
+    });
+    let second_caps = tool.invocation_capabilities(&second_args).unwrap();
     let second = tool
         .execute(
             ToolInvocation {
                 logical_call_id: LogicalCallId::new(2),
                 tool_id: EVAL_TOOL_ID.to_owned(),
-                arguments_json: json!({
-                    "language": "python",
-                    "code": "items.append(4)\nsum(items)"
-                }),
+                arguments_json: second_args,
                 session_id: SessionId::new(9),
                 branch_id: BranchId::new(1),
                 turn_id: TurnId::initial(),
                 binding: None,
-                granted_capabilities: Vec::new(),
+                granted_capabilities: second_caps,
             },
             ctx(2),
         )
@@ -1417,21 +1422,23 @@ async fn python_kernel_oversized_result_drops_structured_json_and_marks_truncate
     }
     let tool = EvalTool::new(config).unwrap();
 
+    let args = json!({
+        "language": "python",
+        "code": "['a' * 512 for _ in range(16)]",
+        "max_output_bytes": 256
+    });
+    let caps = tool.invocation_capabilities(&args).unwrap();
     let output = tool
         .execute(
             ToolInvocation {
                 logical_call_id: LogicalCallId::new(410),
                 tool_id: EVAL_TOOL_ID.to_owned(),
-                arguments_json: json!({
-                    "language": "python",
-                    "code": "['a' * 512 for _ in range(16)]",
-                    "max_output_bytes": 256
-                }),
+                arguments_json: args,
                 session_id: SessionId::new(72),
                 branch_id: BranchId::initial(),
                 turn_id: TurnId::initial(),
                 binding: None,
-                granted_capabilities: Vec::new(),
+                granted_capabilities: caps,
             },
             ToolExecutionContext {
                 host_caps: Arc::new(DenyAllHostCapProxy::new("test")),
@@ -1606,4 +1613,203 @@ except FileNotFoundError:
     }
 
     manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn eval_tool_blocks_empty_grants_for_live_python_and_javascript_in_readonly_and_readwrite_modes()
+ {
+    let ctx = |call_id| ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("test")),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+        earlier_settled: EarlierSettled::default(),
+    };
+
+    let py_workspace = tempfile::tempdir().unwrap();
+    let py_outside = tempfile::tempdir().unwrap();
+    let py_outside_secret = py_outside.path().join("outside-secret.txt");
+    fs::write(&py_outside_secret, "DO_NOT_LEAK").unwrap();
+    fs::write(py_workspace.path().join("seed.txt"), "hello-py").unwrap();
+
+    if python_confined_available(&EvalConfig::new(py_workspace.path())) {
+        let py_readonly_tool = EvalTool::new(EvalConfig::new(py_workspace.path())).unwrap();
+        let py_readonly_denied = py_readonly_tool
+            .execute(
+                ToolInvocation {
+                    logical_call_id: LogicalCallId::new(601),
+                    tool_id: EVAL_TOOL_ID.to_owned(),
+                    arguments_json: json!({
+                        "language": "python",
+                        "code": "oms_read('seed.txt')"
+                    }),
+                    session_id: SessionId::new(80),
+                    branch_id: BranchId::initial(),
+                    turn_id: TurnId::initial(),
+                    binding: None,
+                    granted_capabilities: Vec::new(),
+                },
+                ctx(601),
+            )
+            .await;
+        assert!(
+            matches!(py_readonly_denied, Err(SdkError::CapabilityDenied(_))),
+            "readonly Python with empty grants must fail closed, got {py_readonly_denied:?}"
+        );
+        assert_eq!(py_readonly_tool.manager().active_kernel_count(), 0);
+
+        let py_writable_tool = EvalTool::new(
+            EvalConfig::new(py_workspace.path())
+                .with_workspace_access(WorkspaceAccessMode::ReadWrite),
+        )
+        .unwrap();
+        let py_writable_denied = py_writable_tool
+            .execute(
+                ToolInvocation {
+                    logical_call_id: LogicalCallId::new(602),
+                    tool_id: EVAL_TOOL_ID.to_owned(),
+                    arguments_json: json!({
+                        "language": "python",
+                        "code": "open('denied_py.txt', 'w').write('should-not-exist')"
+                    }),
+                    session_id: SessionId::new(81),
+                    branch_id: BranchId::initial(),
+                    turn_id: TurnId::initial(),
+                    binding: None,
+                    granted_capabilities: Vec::new(),
+                },
+                ctx(602),
+            )
+            .await;
+        assert!(
+            matches!(py_writable_denied, Err(SdkError::CapabilityDenied(_))),
+            "read-write Python with empty grants must fail closed, got {py_writable_denied:?}"
+        );
+        assert_eq!(py_writable_tool.manager().active_kernel_count(), 0);
+        assert!(!py_workspace.path().join("denied_py.txt").exists());
+
+        // With explicit grants from `invocation_capabilities`, ReadWrite Python can write inside
+        // the workspace while OS confinement still blocks reading outside the workspace.
+        let outside_json = serde_json::to_string(&py_outside_secret.to_string_lossy()).unwrap();
+        let py_writable_args = json!({
+            "language": "python",
+            "code": format!(
+                "open('allowed_py.txt', 'w').write('ok')\ntry:\n    open({outside_json}, 'r').read()\n    outside = 'leaked'\nexcept Exception as exc:\n    outside = type(exc).__name__\n{{'written': oms_read('allowed_py.txt'), 'outside': outside}}"
+            )
+        });
+        let py_writable_caps = py_writable_tool
+            .invocation_capabilities(&py_writable_args)
+            .unwrap();
+        let py_writable_ok = py_writable_tool
+            .execute(
+                ToolInvocation {
+                    logical_call_id: LogicalCallId::new(603),
+                    tool_id: EVAL_TOOL_ID.to_owned(),
+                    arguments_json: py_writable_args,
+                    session_id: SessionId::new(81),
+                    branch_id: BranchId::initial(),
+                    turn_id: TurnId::initial(),
+                    binding: None,
+                    granted_capabilities: py_writable_caps,
+                },
+                ctx(603),
+            )
+            .await
+            .unwrap();
+        assert!(!py_writable_ok.is_error, "{py_writable_ok:?}");
+        assert_eq!(
+            py_writable_ok.details_json["result"],
+            json!({"written": "ok", "outside": "PermissionError"})
+        );
+        assert_eq!(
+            fs::read_to_string(py_workspace.path().join("allowed_py.txt")).unwrap(),
+            "ok"
+        );
+        py_writable_tool.manager().shutdown_all().await;
+    }
+
+    let js_workspace = tempfile::tempdir().unwrap();
+    fs::write(js_workspace.path().join("seed.json"), r#"{"v":7}"#).unwrap();
+
+    if javascript_confined_available(&EvalConfig::new(js_workspace.path())) {
+        let js_readonly_tool = EvalTool::new(EvalConfig::new(js_workspace.path())).unwrap();
+        let js_readonly_denied = js_readonly_tool
+            .execute(
+                ToolInvocation {
+                    logical_call_id: LogicalCallId::new(611),
+                    tool_id: EVAL_TOOL_ID.to_owned(),
+                    arguments_json: json!({
+                        "language": "javascript",
+                        "code": "oms_json('seed.json').v"
+                    }),
+                    session_id: SessionId::new(82),
+                    branch_id: BranchId::initial(),
+                    turn_id: TurnId::initial(),
+                    binding: None,
+                    granted_capabilities: Vec::new(),
+                },
+                ctx(611),
+            )
+            .await;
+        assert!(
+            matches!(js_readonly_denied, Err(SdkError::CapabilityDenied(_))),
+            "readonly JavaScript with empty grants must fail closed, got {js_readonly_denied:?}"
+        );
+        assert_eq!(js_readonly_tool.manager().active_kernel_count(), 0);
+
+        let js_writable_tool = EvalTool::new(
+            EvalConfig::new(js_workspace.path())
+                .with_workspace_access(WorkspaceAccessMode::ReadWrite),
+        )
+        .unwrap();
+        let js_writable_denied = js_writable_tool
+            .execute(
+                ToolInvocation {
+                    logical_call_id: LogicalCallId::new(612),
+                    tool_id: EVAL_TOOL_ID.to_owned(),
+                    arguments_json: json!({
+                        "language": "javascript",
+                        "code": "oms_json('seed.json').v + 1"
+                    }),
+                    session_id: SessionId::new(83),
+                    branch_id: BranchId::initial(),
+                    turn_id: TurnId::initial(),
+                    binding: None,
+                    granted_capabilities: Vec::new(),
+                },
+                ctx(612),
+            )
+            .await;
+        assert!(
+            matches!(js_writable_denied, Err(SdkError::CapabilityDenied(_))),
+            "read-write JavaScript with empty grants must fail closed, got {js_writable_denied:?}"
+        );
+        assert_eq!(js_writable_tool.manager().active_kernel_count(), 0);
+
+        let js_writable_args = json!({
+            "language": "javascript",
+            "code": "oms_json('seed.json').v + 35"
+        });
+        let js_writable_caps = js_writable_tool
+            .invocation_capabilities(&js_writable_args)
+            .unwrap();
+        let js_writable_ok = js_writable_tool
+            .execute(
+                ToolInvocation {
+                    logical_call_id: LogicalCallId::new(613),
+                    tool_id: EVAL_TOOL_ID.to_owned(),
+                    arguments_json: js_writable_args,
+                    session_id: SessionId::new(83),
+                    branch_id: BranchId::initial(),
+                    turn_id: TurnId::initial(),
+                    binding: None,
+                    granted_capabilities: js_writable_caps,
+                },
+                ctx(613),
+            )
+            .await
+            .unwrap();
+        assert!(!js_writable_ok.is_error, "{js_writable_ok:?}");
+        assert_eq!(js_writable_ok.details_json["result"], json!(42));
+        js_writable_tool.manager().shutdown_all().await;
+    }
 }

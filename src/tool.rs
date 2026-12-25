@@ -158,12 +158,15 @@ impl EvalTool {
         language: EvalLanguage,
         granted: &[CapabilitySpec],
     ) -> Result<(), SdkError> {
+        let required = self.capabilities_for_language(Some(language))?;
         if granted.is_empty() {
-            // Empty slice denotes a direct caller that does not attach a runtime capability envelope.
-            return Ok(());
+            let detail = required.first().map_or_else(
+                || "no capabilities were granted for eval invocation".to_owned(),
+                describe_missing_capability,
+            );
+            return Err(SdkError::CapabilityDenied(detail));
         }
 
-        let required = self.capabilities_for_language(Some(language))?;
         for req in &required {
             let satisfied = granted
                 .iter()

@@ -15,9 +15,9 @@ use oms_sdk::{
 use oms_tool_eval::{
     EVAL_NODE_PROGRAM_HANDLE, EVAL_PYTHON_PROGRAM_HANDLE, EVAL_TOOL_ID, EvalConfig, EvalError,
     EvalExecutionStatus, EvalKernelManager, EvalLanguage, EvalLimits, EvalRequest, EvalTool,
-    MODULE_ID, MODULE_VERSION, MissingInterpreterPolicy, PUBLISHER_ID, TRUNCATION_NOTICE,
-    WORKSPACE_ROOT_HANDLE, WorkspaceAccessMode, build_rpc_server, handshake_info,
-    module_manifest_toml,
+    MODULE_ID, MODULE_VERSION, MissingInterpreterPolicy, NetworkAccessMode, PUBLISHER_ID,
+    TRUNCATION_NOTICE, WORKSPACE_ROOT_HANDLE, WorkspaceAccessMode, build_rpc_server,
+    handshake_info, module_manifest_toml,
 };
 use oms_wire::WireLimits;
 use serde_json::json;
@@ -544,23 +544,19 @@ async fn eval_tool_descriptor_capabilities_footprint_and_expr_execution() {
         .unwrap();
     assert_eq!(footprint.exclusive_lock_keys, vec!["eval-kernel:python"]);
 
-    // Execute through `Tool::execute` with structured bindings.
+    // Execute through `Tool::execute` with explicit grants and structured bindings.
     let mut bindings = BTreeMap::new();
     bindings.insert("factor".to_owned(), json!(6));
+    let exec_args = json!({
+        "language": "expr",
+        "title": "multiply binding",
+        "code": "factor * 7",
+        "bindings": bindings
+    });
+    let exec_caps = tool.invocation_capabilities(&exec_args).unwrap();
     let output = tool
         .execute(
-            make_invocation(
-                1,
-                1,
-                10,
-                json!({
-                    "language": "expr",
-                    "title": "multiply binding",
-                    "code": "factor * 7",
-                    "bindings": bindings
-                }),
-                Vec::new(),
-            ),
+            make_invocation(1, 1, 10, exec_args, exec_caps),
             make_tool_ctx(10),
         )
         .await
@@ -1417,19 +1413,15 @@ async fn expr_oversized_result_drops_structured_json_and_sets_truncated_within_o
     // Large array of 64 KiB strings exceeds `max_output_bytes = 1024`: `details_json["result"]`
     // must be dropped to null, `truncated` must be true, and `result_repr` must stay <= 1024 bytes.
     let big_code = r#"let piece = "a" * 65536; [piece, piece, piece, piece]"#;
+    let big_args = json!({
+        "language": "expr",
+        "code": big_code,
+        "max_output_bytes": 1024
+    });
+    let big_caps = tool.invocation_capabilities(&big_args).unwrap();
     let tool_out = tool
         .execute(
-            make_invocation(
-                1,
-                1,
-                301,
-                json!({
-                    "language": "expr",
-                    "code": big_code,
-                    "max_output_bytes": 1024
-                }),
-                Vec::new(),
-            ),
+            make_invocation(1, 1, 301, big_args, big_caps),
             make_tool_ctx(301),
         )
         .await
@@ -1452,19 +1444,15 @@ async fn expr_oversized_result_drops_structured_json_and_sets_truncated_within_o
     assert_ne!(repr, "");
 
     // An in-budget result under the same cap returns structured JSON with `truncated == false`.
+    let small_args = json!({
+        "language": "expr",
+        "code": "[1, 2, 3]",
+        "max_output_bytes": 1024
+    });
+    let small_caps = tool.invocation_capabilities(&small_args).unwrap();
     let small_out = tool
         .execute(
-            make_invocation(
-                1,
-                1,
-                302,
-                json!({
-                    "language": "expr",
-                    "code": "[1, 2, 3]",
-                    "max_output_bytes": 1024
-                }),
-                Vec::new(),
-            ),
+            make_invocation(1, 1, 302, small_args, small_caps),
             make_tool_ctx(302),
         )
         .await
@@ -1472,4 +1460,179 @@ async fn expr_oversized_result_drops_structured_json_and_sets_truncated_within_o
     assert!(!small_out.is_error, "{small_out:?}");
     assert_eq!(small_out.details_json["result"], json!([1, 2, 3]));
     assert_eq!(small_out.details_json["truncated"], json!(false));
+}
+
+#[tokio::test]
+async fn eval_tool_denies_empty_grants_for_python_javascript_and_expr_in_readonly_and_readwrite_modes()
+ {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(workspace.path().join("secret.txt"), "workspace-secret").unwrap();
+
+    // 1. ReadOnly workspace mode: empty grant list MUST fail closed with `CapabilityDenied`
+    //    across Python, JavaScript (all aliases), and `expr` without spawning any kernel.
+    let readonly_tool = EvalTool::new(EvalConfig::new(workspace.path())).unwrap();
+    let readonly_cases = [
+        ("python", "oms_read('secret.txt')"),
+        ("py", "1 + 1"),
+        ("javascript", "oms_read('secret.txt')"),
+        ("js", "1 + 1"),
+        ("node", "1 + 1"),
+        ("expr", r#"oms_read("secret.txt")"#),
+        ("expr", "1 + 1"),
+    ];
+    for (idx, (lang, code)) in readonly_cases.into_iter().enumerate() {
+        let call_id = 500u64.saturating_add(u64::try_from(idx).unwrap_or(0));
+        let denied = readonly_tool
+            .execute(
+                make_invocation(
+                    1,
+                    1,
+                    call_id,
+                    json!({"language": lang, "code": code}),
+                    Vec::new(),
+                ),
+                make_tool_ctx(call_id),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SdkError::CapabilityDenied(_))),
+            "readonly empty grants must fail closed for `{lang}` (`{code}`), got {denied:?}"
+        );
+    }
+    assert_eq!(readonly_tool.manager().active_kernel_count(), 0);
+
+    // 2. ReadWrite workspace mode: empty grant list MUST fail closed for Python, JavaScript,
+    //    and `expr` without spawning any kernel or creating any workspace file.
+    let readwrite_tool = EvalTool::new(
+        EvalConfig::new(workspace.path()).with_workspace_access(WorkspaceAccessMode::ReadWrite),
+    )
+    .unwrap();
+    let readwrite_cases = [
+        ("python", "open('ungranted_py.txt', 'w').write('x')"),
+        ("javascript", "1 + 1"),
+        ("expr", "1 + 1"),
+    ];
+    for (idx, (lang, code)) in readwrite_cases.into_iter().enumerate() {
+        let call_id = 520u64.saturating_add(u64::try_from(idx).unwrap_or(0));
+        let denied = readwrite_tool
+            .execute(
+                make_invocation(
+                    1,
+                    1,
+                    call_id,
+                    json!({"language": lang, "code": code}),
+                    Vec::new(),
+                ),
+                make_tool_ctx(call_id),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SdkError::CapabilityDenied(_))),
+            "read-write empty grants must fail closed for `{lang}`, got {denied:?}"
+        );
+    }
+    assert_eq!(readwrite_tool.manager().active_kernel_count(), 0);
+    assert!(!workspace.path().join("ungranted_py.txt").exists());
+
+    // ReadWrite workspace mode with only ReadOnly grants (omitting `FsWrite`) MUST also deny
+    // both Python and JavaScript.
+    let root_handle = ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).unwrap();
+    let full_fs_read = CapabilitySpec::FsRead {
+        root_handle,
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    };
+    for (idx, (lang, prog_handle)) in [
+        ("python", EVAL_PYTHON_PROGRAM_HANDLE),
+        ("javascript", EVAL_NODE_PROGRAM_HANDLE),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call_id = 530u64.saturating_add(u64::try_from(idx).unwrap_or(0));
+        let denied = readwrite_tool
+            .execute(
+                make_invocation(
+                    1,
+                    1,
+                    call_id,
+                    json!({"language": lang, "code": "1 + 1"}),
+                    vec![
+                        CapabilitySpec::ProcessSpawn {
+                            allowed_program_handles: vec![
+                                ResourceHandleId::new(prog_handle).unwrap(),
+                            ],
+                            allow_network: false,
+                        },
+                        full_fs_read.clone(),
+                    ],
+                ),
+                make_tool_ctx(call_id),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SdkError::CapabilityDenied(_))),
+            "read-write `{lang}` without FsWrite grant must fail closed, got {denied:?}"
+        );
+    }
+    assert_eq!(readwrite_tool.manager().active_kernel_count(), 0);
+
+    // 3. Network-enabled ReadWrite mode and FallbackToExpr policy MUST both reject empty grants.
+    let net_rw_tool = EvalTool::new(
+        EvalConfig::new(workspace.path())
+            .with_workspace_access(WorkspaceAccessMode::ReadWrite)
+            .with_network_access(NetworkAccessMode::Enabled),
+    )
+    .unwrap();
+    for (idx, lang) in ["python", "javascript"].into_iter().enumerate() {
+        let call_id = 540u64.saturating_add(u64::try_from(idx).unwrap_or(0));
+        let denied = net_rw_tool
+            .execute(
+                make_invocation(
+                    1,
+                    1,
+                    call_id,
+                    json!({"language": lang, "code": "1 + 1"}),
+                    Vec::new(),
+                ),
+                make_tool_ctx(call_id),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SdkError::CapabilityDenied(_))),
+            "network+readwrite empty grants must fail closed for `{lang}`, got {denied:?}"
+        );
+    }
+
+    let fallback_tool = EvalTool::new(
+        EvalConfig::new(workspace.path())
+            .with_python_interpreter(workspace.path().join("missing-python"))
+            .with_javascript_interpreter(workspace.path().join("missing-node"))
+            .with_missing_interpreter_policy(MissingInterpreterPolicy::FallbackToExpr),
+    )
+    .unwrap();
+    for (idx, lang) in ["python", "javascript"].into_iter().enumerate() {
+        let call_id = 550u64.saturating_add(u64::try_from(idx).unwrap_or(0));
+        let denied = fallback_tool
+            .execute(
+                make_invocation(
+                    1,
+                    1,
+                    call_id,
+                    json!({"language": lang, "code": "20 + 22"}),
+                    Vec::new(),
+                ),
+                make_tool_ctx(call_id),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SdkError::CapabilityDenied(_))),
+            "FallbackToExpr must not bypass empty-grant denial for `{lang}`, got {denied:?}"
+        );
+    }
 }
