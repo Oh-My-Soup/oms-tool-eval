@@ -4,9 +4,8 @@ publisher_id = "oms-dev"
 module_package_version = "0.1.0"
 rust_sdk_version = "0.1.0"
 target_triple = "x86_64-unknown-linux-gnu"
-transport = "native_rpc_stdio"
-trust_class = "confined_native"
-entrypoint = "bin/oms-tool-eval"
+transport = "static_rust"
+trust_class = "trusted_static"
 description = "Opt-in confined stateful Python/JavaScript eval kernels and pure-Rust sandboxed expression evaluator for OMS"
 
 [[interfaces]]

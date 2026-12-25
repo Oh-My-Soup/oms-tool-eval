@@ -104,6 +104,19 @@ class _ProxyStream(io.TextIOBase):
         return None
 
 
+def _exec_user_code(code, user_ns):
+    tree = ast.parse(code, "<eval>", "exec")
+    if tree.body and isinstance(tree.body[-1], ast.Expr):
+        last_expr = tree.body.pop()
+        if tree.body:
+            exec(compile(tree, "<eval>", "exec"), user_ns, user_ns)
+        expr_node = ast.Expression(last_expr.value)
+        ast.fix_missing_locations(expr_node)
+        return eval(compile(expr_node, "<eval>", "eval"), user_ns, user_ns)
+    exec(compile(tree, "<eval>", "exec"), user_ns, user_ns)
+    return None
+
+
 def _run_kernel():
     # Detach private control stdin and frame stdout before executing any user code.
     try:
@@ -305,15 +318,15 @@ def _run_kernel():
 
     def _serialize_result(value, max_bytes):
         if value is None:
-            return None, None
-        repr_text, _ = _truncate_utf8(repr(value), max_bytes)
+            return None, None, False
+        repr_text, repr_trunc = _truncate_utf8(repr(value), max_bytes)
         try:
             encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
             if len(encoded.encode("utf-8")) <= max_bytes:
-                return json.loads(encoded), repr_text
+                return json.loads(encoded), repr_text, bool(repr_trunc)
+            return None, repr_text, True
         except (TypeError, ValueError, OverflowError):
-            pass
-        return None, repr_text
+            return None, repr_text, bool(repr_trunc)
 
     user_ns = _fresh_namespace()
     execution_count = 0
@@ -370,6 +383,7 @@ def _run_kernel():
             status = "ok"
             result_json = None
             result_repr = None
+            result_trunc = False
             err_payload = None
 
             try:
@@ -379,19 +393,8 @@ def _run_kernel():
                         if isinstance(key, str) and key.isidentifier() and not key.startswith("_"):
                             user_ns[key] = val
 
-                tree = ast.parse(code, "<eval>", "exec")
-                value = None
-                if tree.body and isinstance(tree.body[-1], ast.Expr):
-                    last_expr = tree.body.pop()
-                    if tree.body:
-                        exec(compile(tree, "<eval>", "exec"), user_ns, user_ns)
-                    expr_node = ast.Expression(last_expr.value)
-                    ast.fix_missing_locations(expr_node)
-                    value = eval(compile(expr_node, "<eval>", "eval"), user_ns, user_ns)
-                else:
-                    exec(compile(tree, "<eval>", "exec"), user_ns, user_ns)
-
-                result_json, result_repr = _serialize_result(value, cell_cap)
+                value = _exec_user_code(code, user_ns)
+                result_json, result_repr, result_trunc = _serialize_result(value, cell_cap)
             except BaseException as exc:
                 msg_text, _ = _truncate_utf8(str(exc), cell_cap)
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -445,7 +448,7 @@ def _run_kernel():
                 "execution_count": execution_count,
                 "stdout": stdout_text,
                 "stderr": stderr_text,
-                "truncated": bool(stdout_trunc or stderr_trunc),
+                "truncated": bool(stdout_trunc or stderr_trunc or result_trunc),
                 "result": result_json,
                 "result_repr": result_repr,
                 "error": err_payload,
@@ -607,6 +610,40 @@ const VM_BOOTSTRAP = `(function(readFn, truncFn, outFn, errFn, workspacePath) {
   const utf8StrictDecoder = new TextDecoder("utf-8", { fatal: true });
   let activeStdout = null;
   let activeStderr = null;
+  let inCell = false;
+
+  function recordAsyncError(label, err) {
+    if (!activeStderr) return;
+    let detail = "[uninspectable error]";
+    try {
+      detail = util.inspect(err, {
+        customInspect: false,
+        depth: 2,
+        maxArrayLength: 50,
+        maxStringLength: Math.min(activeStderr.maxBytes + 64, 65536),
+      });
+    } catch (_) {}
+    const formatted = truncateUtf8(`${label}: ${detail}\n`, activeStderr.maxBytes);
+    activeStderr.append(formatted.text);
+    if (formatted.truncated) {
+      activeStderr.truncated = true;
+    }
+  }
+
+  process.on("unhandledRejection", (reason) => {
+    try {
+      recordAsyncError("UnhandledPromiseRejection", reason);
+    } catch (_) {}
+  });
+
+  process.on("uncaughtException", (err) => {
+    if (!inCell || !activeStderr) {
+      process.exit(1);
+    }
+    try {
+      recordAsyncError("UncaughtException", err);
+    } catch (_) {}
+  });
 
   process.stdout.write = (chunk) => {
     if (activeStdout) {
@@ -747,21 +784,24 @@ const VM_BOOTSTRAP = `(function(readFn, truncFn, outFn, errFn, workspacePath) {
 
   function serializeResult(value, maxBytes) {
     if (value === undefined) {
-      return { result: null, resultRepr: null };
+      return { result: null, resultRepr: null, truncated: false };
     }
-    const repr = truncateUtf8(
+    const reprRes = truncateUtf8(
       util.inspect(value, { customInspect: false, depth: 4, maxArrayLength: 100 }),
       maxBytes
-    ).text;
+    );
     try {
       const encoded = JSON.stringify(value);
-      if (encoded !== undefined && Buffer.byteLength(encoded, "utf8") <= maxBytes) {
-        return { result: JSON.parse(encoded), resultRepr: repr };
+      if (encoded !== undefined) {
+        if (Buffer.byteLength(encoded, "utf8") <= maxBytes) {
+          return { result: JSON.parse(encoded), resultRepr: reprRes.text, truncated: reprRes.truncated };
+        }
+        return { result: null, resultRepr: reprRes.text, truncated: true };
       }
     } catch (_) {
       // Non-JSON value falls back to bounded repr only.
     }
-    return { result: null, resultRepr: repr };
+    return { result: null, resultRepr: reprRes.text, truncated: reprRes.truncated };
   }
 
   let session = freshSession();
@@ -808,11 +848,13 @@ const VM_BOOTSTRAP = `(function(readFn, truncFn, outFn, errFn, workspacePath) {
 
       activeStdout = new BoundedBuffer(cellCap);
       activeStderr = new BoundedBuffer(cellCap);
+      inCell = true;
       executionCount += 1;
 
       let status = "ok";
       let result = null;
       let resultRepr = null;
+      let resultTruncated = false;
       let errPayload = null;
 
       try {
@@ -823,6 +865,7 @@ const VM_BOOTSTRAP = `(function(readFn, truncFn, outFn, errFn, workspacePath) {
         const serialized = serializeResult(value, cellCap);
         result = serialized.result;
         resultRepr = serialized.resultRepr;
+        resultTruncated = Boolean(serialized.truncated);
       } catch (err) {
         status = "error";
         let name = "Error";
@@ -848,6 +891,10 @@ const VM_BOOTSTRAP = `(function(readFn, truncFn, outFn, errFn, workspacePath) {
         errPayload = { ename: name, message, traceback: stack };
       }
 
+      // Flush pending microtasks and unhandled promise rejections inside this cell's capture window.
+      await new Promise((resolve) => setImmediate(resolve));
+
+      inCell = false;
       const outRes = activeStdout.finish();
       const errRes = activeStderr.finish();
       activeStdout = null;
@@ -861,14 +908,16 @@ const VM_BOOTSTRAP = `(function(readFn, truncFn, outFn, errFn, workspacePath) {
         execution_count: executionCount,
         stdout: outRes.text,
         stderr: errRes.text,
-        truncated: Boolean(outRes.truncated || errRes.truncated),
+        truncated: Boolean(outRes.truncated || errRes.truncated || resultTruncated),
         result,
         result_repr: resultRepr,
         error: errPayload,
       });
     }
   }
-})();
+})().catch(() => {
+  process.exit(1);
+});
 "#;
 
 #[cfg(test)]
@@ -893,10 +942,17 @@ mod tests {
         assert!(JS_RUNNER_SCRIPT.contains(
             "if (Number.isFinite(parsed)) {\n            cap = Math.max(1, Math.floor(parsed));"
         ));
+        assert!(JS_RUNNER_SCRIPT.contains(r#"process.on("unhandledRejection""#));
+        assert!(JS_RUNNER_SCRIPT.contains(r#"process.on("uncaughtException""#));
+        assert!(
+            JS_RUNNER_SCRIPT.contains("await new Promise((resolve) => setImmediate(resolve));")
+        );
+        assert!(JS_RUNNER_SCRIPT.contains("})().catch(() => {\n  process.exit(1);\n});"));
     }
 
     #[test]
     fn python_runner_uses_incremental_utf8_decoding_and_non_leaking_sync_markers() {
+        assert!(PYTHON_RUNNER_SCRIPT.contains("def _exec_user_code(code, user_ns):"));
         assert!(
             PYTHON_RUNNER_SCRIPT.contains(r#"codecs.getincrementaldecoder("utf-8")("replace")"#)
         );

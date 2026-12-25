@@ -664,9 +664,9 @@ fn embedded_module_manifest_parses_and_matches_rpc_handshake() {
     manifest.check_host_compatibility().unwrap();
     assert_eq!(manifest.module_id.as_str(), MODULE_ID);
     assert_eq!(manifest.publisher_id.as_str(), PUBLISHER_ID);
-    assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
-    assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
-    assert!(manifest.entrypoint.is_some());
+    assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
+    assert_eq!(manifest.transport, ModuleTransport::StaticRust);
+    assert!(manifest.entrypoint.is_none());
 
     let limits = WireLimits::default();
     let info = handshake_info(&limits);
@@ -1324,4 +1324,152 @@ async fn expr_oms_truncate_preserves_multibyte_boundaries_without_trailing_space
             "unexpected oms_truncate result for `{code}`"
         );
     }
+}
+
+#[tokio::test]
+async fn expr_deep_left_recursive_pipeline_additive_and_postfix_chains_enforce_ast_depth() {
+    let workspace = tempfile::tempdir().unwrap();
+    let manager = EvalKernelManager::new(EvalConfig::new(workspace.path())).unwrap();
+
+    // Deep chained `|>`, `+`, `.a`, and `[0]` chains must fail closed against default `expr_max_ast_depth = 64`
+    // without building deep ASTs or overflowing stack on Drop.
+    let deep_pipes = format!("1{}", " |> abs()".repeat(200));
+    let very_deep_pipes = format!("1{}", " |> abs".repeat(5_400));
+    let deep_adds = (0..5_000).map(|_| "1").collect::<Vec<_>>().join(" + ");
+    let deep_members = format!("let root = {{}}; root{}", ".a".repeat(5_000));
+    let deep_indexes = format!("let arr = [0]; arr{}", "[0]".repeat(200));
+    let mixed_precedence = format!(
+        "let root = {{}}; root{}{}{}{}",
+        ".a".repeat(25),
+        " * 1".repeat(25),
+        " + 1".repeat(25),
+        " |> abs".repeat(25)
+    );
+    let nested_paren_left_chain = format!(
+        "(({}){}){}",
+        (0..25).map(|_| "1").collect::<Vec<_>>().join(" + "),
+        " + 1".repeat(25),
+        " + 1".repeat(25)
+    );
+
+    for (label, code) in [
+        ("pipe-200", deep_pipes),
+        ("pipe-5400", very_deep_pipes),
+        ("add-5000", deep_adds),
+        ("member-5000", deep_members),
+        ("index-200", deep_indexes),
+        ("mixed-precedence", mixed_precedence),
+        ("nested-paren-left-chain", nested_paren_left_chain),
+    ] {
+        let outcome = manager
+            .execute(
+                EvalRequest::new(
+                    SessionId::initial(),
+                    BranchId::initial(),
+                    EvalLanguage::Expr,
+                    code,
+                ),
+                CancelSignal::never(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            outcome.is_error(),
+            "expected AST depth rejection for `{label}`, got {outcome:?}"
+        );
+        match outcome.status {
+            EvalExecutionStatus::RuntimeError(err) => {
+                assert!(
+                    err.message.contains("max depth"),
+                    "expected max depth error for `{label}`, got {err:?}"
+                );
+            }
+            other => panic!("expected runtime error for `{label}`, got {other:?}"),
+        }
+    }
+
+    // Normal chained expressions comfortably below `expr_max_ast_depth = 64` continue to work.
+    let ok_chain = format!(
+        "let nested = {{\"a\": {{\"b\": {{\"c\": 5}}}}}}; nested.a.b.c + {} |> abs() |> abs()",
+        (0..10).map(|_| "1").collect::<Vec<_>>().join(" + ")
+    );
+    let ok_res = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Expr,
+                ok_chain,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!ok_res.is_error(), "{ok_res:?}");
+    assert_eq!(ok_res.result, Some(json!(15)));
+}
+
+#[tokio::test]
+async fn expr_oversized_result_drops_structured_json_and_sets_truncated_within_output_cap() {
+    let workspace = tempfile::tempdir().unwrap();
+    let tool = EvalTool::new(EvalConfig::new(workspace.path())).unwrap();
+
+    // Large array of 64 KiB strings exceeds `max_output_bytes = 1024`: `details_json["result"]`
+    // must be dropped to null, `truncated` must be true, and `result_repr` must stay <= 1024 bytes.
+    let big_code = r#"let piece = "a" * 65536; [piece, piece, piece, piece]"#;
+    let tool_out = tool
+        .execute(
+            make_invocation(
+                1,
+                1,
+                301,
+                json!({
+                    "language": "expr",
+                    "code": big_code,
+                    "max_output_bytes": 1024
+                }),
+                Vec::new(),
+            ),
+            make_tool_ctx(301),
+        )
+        .await
+        .unwrap();
+    assert!(!tool_out.is_error, "{tool_out:?}");
+    assert!(
+        tool_out.details_json["result"].is_null(),
+        "oversized expr result must be omitted from details_json: {:?}",
+        tool_out.details_json
+    );
+    assert_eq!(tool_out.details_json["truncated"], json!(true));
+    let repr = tool_out.details_json["result_repr"]
+        .as_str()
+        .expect("oversized expr result should retain bounded result_repr preview");
+    assert!(
+        repr.len() <= 1024,
+        "result_repr exceeded cap: {}",
+        repr.len()
+    );
+    assert_ne!(repr, "");
+
+    // An in-budget result under the same cap returns structured JSON with `truncated == false`.
+    let small_out = tool
+        .execute(
+            make_invocation(
+                1,
+                1,
+                302,
+                json!({
+                    "language": "expr",
+                    "code": "[1, 2, 3]",
+                    "max_output_bytes": 1024
+                }),
+                Vec::new(),
+            ),
+            make_tool_ctx(302),
+        )
+        .await
+        .unwrap();
+    assert!(!small_out.is_error, "{small_out:?}");
+    assert_eq!(small_out.details_json["result"], json!([1, 2, 3]));
+    assert_eq!(small_out.details_json["truncated"], json!(false));
 }

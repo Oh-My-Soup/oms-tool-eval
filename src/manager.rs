@@ -317,12 +317,13 @@ impl EvalKernelManager {
 
         match eval_res {
             Ok(output) => {
-                let result_repr =
-                    Some(output.value.display_text_bounded(
-                        max_output_bytes,
-                        self.config.limits.expr_max_ast_depth,
-                    ));
-                let result_json = output.value.to_json()?;
+                let (result_repr_text, repr_truncated) = output
+                    .value
+                    .display_text_bounded(max_output_bytes, self.config.limits.expr_max_ast_depth);
+                let result_json = output
+                    .value
+                    .to_json_bounded(max_output_bytes, self.config.limits.expr_max_ast_depth)?;
+                let result_truncated = result_json.is_none();
                 Ok(EvalOutcome {
                     language: EvalLanguage::Expr,
                     kernel_id: None,
@@ -331,9 +332,9 @@ impl EvalKernelManager {
                     status: EvalExecutionStatus::Ok,
                     stdout: output.stdout,
                     stderr: String::new(),
-                    result: Some(result_json),
-                    result_repr,
-                    truncated: output.truncated,
+                    result: result_json,
+                    result_repr: Some(result_repr_text),
+                    truncated: output.truncated || repr_truncated || result_truncated,
                     restarted,
                     duration_ms,
                     confinement_backend: Some("pure-rust-sandbox".to_owned()),
@@ -383,17 +384,9 @@ impl EvalKernelManager {
         let mut restarted = false;
 
         if request.reset {
-            if let Some(existing) = guard.as_mut() {
-                if existing.is_alive() {
-                    let reset_cell_id = self.allocate_cell_id()?;
-                    if existing.reset(reset_cell_id, timeout_ms).await.is_err() {
-                        *guard = None;
-                    }
-                    restarted = true;
-                } else {
-                    *guard = None;
-                    restarted = true;
-                }
+            if let Some(mut existing) = guard.take() {
+                existing.shutdown().await;
+                restarted = true;
             }
         }
 

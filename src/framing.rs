@@ -101,10 +101,6 @@ pub(crate) enum KernelInboundFrame<'frame> {
         #[serde(skip_serializing_if = "Option::is_none")]
         bindings: Option<&'frame BTreeMap<String, serde_json::Value>>,
     },
-    Reset {
-        id: u64,
-        nonce: &'frame str,
-    },
     Exit,
 }
 

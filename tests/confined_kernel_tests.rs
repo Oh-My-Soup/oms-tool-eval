@@ -1198,7 +1198,7 @@ async fn python_kernel_reset_restores_stdout_and_stderr_capture_after_stream_rea
     assert_eq!(detached.stderr, "");
     assert_eq!(detached.result, Some(json!("detached")));
 
-    // Reset cell with `reset: true` must re-attach proxy streams on the same kernel process.
+    // Reset cell with `reset: true` spawns a fresh confined kernel process with clean streams.
     let restored = manager
         .execute(
             EvalRequest::new(
@@ -1214,12 +1214,13 @@ async fn python_kernel_reset_restores_stdout_and_stderr_capture_after_stream_rea
         .unwrap();
     assert!(!restored.is_error(), "{restored:?}");
     assert!(restored.restarted);
-    assert_eq!(restored.kernel_id, detached.kernel_id);
+    assert_ne!(restored.kernel_id, detached.kernel_id);
+    assert_eq!(restored.execution_count, 1);
     assert_eq!(restored.stdout, "stdout-restored\n");
     assert_eq!(restored.stderr, "stderr-restored\n");
     assert_eq!(restored.result, Some(json!("restored")));
 
-    // Subsequent cell continues capturing stdout and stderr cleanly after reset.
+    // Subsequent cell continues capturing stdout and stderr cleanly on the fresh kernel.
     let follow_up = manager
         .execute(
             EvalRequest::new(
@@ -1233,7 +1234,7 @@ async fn python_kernel_reset_restores_stdout_and_stderr_capture_after_stream_rea
         .await
         .unwrap();
     assert!(!follow_up.is_error(), "{follow_up:?}");
-    assert_eq!(follow_up.kernel_id, detached.kernel_id);
+    assert_eq!(follow_up.kernel_id, restored.kernel_id);
     assert_eq!(follow_up.stdout, "still-captured\n");
     assert_eq!(follow_up.stderr, "still-err\n");
     assert_eq!(follow_up.result, Some(json!("ok")));
@@ -1320,6 +1321,219 @@ async fn javascript_kernel_oms_truncate_clamps_zero_and_negative_caps_to_one_byt
             "omitted_default": "abcdef",
         }))
     );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_reset_spawns_fresh_confined_process_with_new_pid() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let first = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(71),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "tainted_marker = 'before-reset'\ntainted_marker",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_error(), "{first:?}");
+    let old_pid = manager
+        .kernel_pid(
+            SessionId::new(71),
+            BranchId::initial(),
+            EvalLanguage::Python,
+        )
+        .expect("live python kernel must expose an OS PID");
+
+    let after_reset = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(71),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "'tainted_marker' in globals()",
+            )
+            .with_reset(true),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!after_reset.is_error(), "{after_reset:?}");
+    assert!(after_reset.restarted);
+    assert_eq!(after_reset.execution_count, 1);
+    assert_eq!(after_reset.result, Some(json!(false)));
+    assert_ne!(after_reset.kernel_id, first.kernel_id);
+
+    let new_pid = manager
+        .kernel_pid(
+            SessionId::new(71),
+            BranchId::initial(),
+            EvalLanguage::Python,
+        )
+        .expect("respawned python kernel must expose a fresh OS PID");
+    assert_ne!(
+        new_pid, old_pid,
+        "reset: true must spawn a fresh confined subprocess instead of reusing PID {old_pid}"
+    );
+
+    let mut old_exited = false;
+    for _ in 0..20 {
+        if !oms_confinement::process_is_running(old_pid) {
+            old_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        old_exited,
+        "previous confined Python kernel PID {old_pid} was not terminated on reset"
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_oversized_result_drops_structured_json_and_marks_truncated() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let tool = EvalTool::new(config).unwrap();
+
+    let output = tool
+        .execute(
+            ToolInvocation {
+                logical_call_id: LogicalCallId::new(410),
+                tool_id: EVAL_TOOL_ID.to_owned(),
+                arguments_json: json!({
+                    "language": "python",
+                    "code": "['a' * 512 for _ in range(16)]",
+                    "max_output_bytes": 256
+                }),
+                session_id: SessionId::new(72),
+                branch_id: BranchId::initial(),
+                turn_id: TurnId::initial(),
+                binding: None,
+                granted_capabilities: Vec::new(),
+            },
+            ToolExecutionContext {
+                host_caps: Arc::new(DenyAllHostCapProxy::new("test")),
+                progress: ProgressReporter::noop(LogicalCallId::new(410)),
+                cancel: CancelSignal::never(),
+                earlier_settled: EarlierSettled::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!output.is_error, "{output:?}");
+    assert!(
+        output.details_json["result"].is_null(),
+        "oversized Python result must be omitted from details_json: {:?}",
+        output.details_json
+    );
+    assert_eq!(output.details_json["truncated"], json!(true));
+    let repr = output.details_json["result_repr"]
+        .as_str()
+        .expect("oversized Python result should retain bounded result_repr");
+    assert!(
+        repr.len() <= 256,
+        "result_repr exceeded cap: {}",
+        repr.len()
+    );
+
+    tool.manager().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn javascript_kernel_survives_unhandled_promise_rejection_and_preserves_state() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !javascript_confined_available(&config) {
+        return;
+    }
+
+    let manager = EvalKernelManager::new(config).unwrap();
+    let seed = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(73),
+                BranchId::initial(),
+                EvalLanguage::JavaScript,
+                "var preserved = 41; preserved",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!seed.is_error(), "{seed:?}");
+    assert_eq!(seed.result, Some(json!(41)));
+
+    // Trigger an unhandled Promise rejection; the persistent JS kernel must stay alive.
+    let rejected = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(73),
+                BranchId::initial(),
+                EvalLanguage::JavaScript,
+                "Promise.reject('boom'); preserved + 1",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!rejected.is_error(), "{rejected:?}");
+    assert_eq!(rejected.kernel_id, seed.kernel_id);
+    assert_eq!(rejected.result, Some(json!(42)));
+    assert!(
+        rejected.stderr.contains("UnhandledPromiseRejection") && rejected.stderr.contains("boom"),
+        "expected bounded unhandled rejection notice in stderr, got: {:?}",
+        rejected.stderr
+    );
+
+    // Async IIFE throwing an Error also must not crash the persistent kernel.
+    let async_throw = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(73),
+                BranchId::initial(),
+                EvalLanguage::JavaScript,
+                "(async () => { throw new Error('async-boom'); })(); preserved + 2",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!async_throw.is_error(), "{async_throw:?}");
+    assert_eq!(async_throw.kernel_id, seed.kernel_id);
+    assert_eq!(async_throw.result, Some(json!(43)));
+
+    // Subsequent cell still runs on the exact same kernel with preserved state!
+    let follow_up = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(73),
+                BranchId::initial(),
+                EvalLanguage::JavaScript,
+                "preserved",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!follow_up.is_error(), "{follow_up:?}");
+    assert_eq!(follow_up.kernel_id, seed.kernel_id);
+    assert_eq!(follow_up.result, Some(json!(41)));
 
     manager.shutdown_all().await;
 }

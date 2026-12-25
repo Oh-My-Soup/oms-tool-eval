@@ -23,7 +23,7 @@ use crate::{
         CellNonce, ClassifiedLine, KernelInboundFrame, KernelOutboundFrame, SessionSentinel,
         classify_stdout_line, encode_inbound_frame, validate_done_frame,
     },
-    output::{BoundedOutputBuffer, truncate_with_notice},
+    output::{BoundedOutputBuffer, json_value_fits_within_bytes, truncate_with_notice},
     types::{
         CellId, EvalConfig, EvalExecutionError, EvalExecutionStatus, EvalLanguage, EvalOutcome,
         KernelId,
@@ -233,53 +233,6 @@ impl ConfinedKernelProcess {
                 duration_ms,
                 raw_stdout,
             )),
-        }
-    }
-
-    /// Reset the persistent user namespace inside the live kernel without restarting the process.
-    pub(crate) async fn reset(
-        &mut self,
-        cell_id: CellId,
-        timeout_ms: u64,
-    ) -> Result<(), EvalError> {
-        if !self.alive {
-            return Err(EvalError::KernelProtocolViolation {
-                reason: "cannot reset terminated kernel".to_owned(),
-            });
-        }
-        let nonce = CellNonce::generate()?;
-        let encoded = encode_inbound_frame(&KernelInboundFrame::Reset {
-            id: cell_id.as_u64(),
-            nonce: nonce.as_str(),
-        })?;
-        self.write_inbound_line(&encoded).await?;
-        let mut discard = BoundedOutputBuffer::new(4096);
-        let mut pending_newline = false;
-        let max_line_bytes = compute_max_frame_line_bytes(4096);
-        let wait_res = timeout(
-            Duration::from_millis(timeout_ms),
-            self.await_done_frame(
-                cell_id,
-                &nonce,
-                max_line_bytes,
-                &mut discard,
-                &mut pending_newline,
-            ),
-        )
-        .await;
-        match wait_res {
-            Ok(Ok(_)) => {
-                self.execution_count = 0;
-                Ok(())
-            }
-            Ok(Err(error)) => {
-                self.kill_now().await;
-                Err(error)
-            }
-            Err(_) => {
-                self.kill_now().await;
-                Err(EvalError::ExecutionTimedOut { timeout_ms })
-            }
         }
     }
 
@@ -493,8 +446,15 @@ impl ConfinedKernelProcess {
         }
         let (final_stderr, stderr_trunc) = combined_stderr.into_parts();
 
-        let any_truncated =
-            truncated || unframed_trunc || stdout_trunc || raw_stderr_trunc || stderr_trunc;
+        let (final_result, final_result_repr, result_or_repr_trunc) =
+            bound_done_result_and_repr(result, result_repr, max_output_bytes);
+
+        let any_truncated = truncated
+            || unframed_trunc
+            || stdout_trunc
+            || raw_stderr_trunc
+            || stderr_trunc
+            || result_or_repr_trunc;
 
         let exec_status = if status == "ok" {
             EvalExecutionStatus::Ok
@@ -514,8 +474,8 @@ impl ConfinedKernelProcess {
             status: exec_status,
             stdout: final_stdout,
             stderr: final_stderr,
-            result,
-            result_repr: result_repr.map(|repr| truncate_with_notice(&repr, max_output_bytes).0),
+            result: final_result,
+            result_repr: final_result_repr,
             truncated: any_truncated,
             restarted,
             duration_ms,
@@ -649,9 +609,33 @@ async fn read_line_bounded(
     }
 }
 
+fn bound_done_result_and_repr(
+    result: Option<serde_json::Value>,
+    result_repr: Option<String>,
+    max_output_bytes: usize,
+) -> (Option<serde_json::Value>, Option<String>, bool) {
+    let (bounded_result, result_trunc) = match result {
+        Some(value) if json_value_fits_within_bytes(&value, max_output_bytes) => {
+            (Some(value), false)
+        }
+        Some(_) => (None, true),
+        None => (None, false),
+    };
+    let (bounded_repr, repr_trunc) = match result_repr {
+        Some(repr) => {
+            let (clipped, was_trunc) = truncate_with_notice(&repr, max_output_bytes);
+            (Some(clipped), was_trunc)
+        }
+        None => (None, false),
+    };
+    (bounded_result, bounded_repr, result_trunc || repr_trunc)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compute_max_frame_line_bytes;
+    use serde_json::json;
+
+    use super::{bound_done_result_and_repr, compute_max_frame_line_bytes};
     use crate::types::{DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES};
 
     #[test]
@@ -662,5 +646,22 @@ mod tests {
 
         let hard_cap = compute_max_frame_line_bytes(HARD_MAX_OUTPUT_BYTES);
         assert!(hard_cap >= HARD_MAX_OUTPUT_BYTES.saturating_mul(18));
+    }
+
+    #[test]
+    fn host_side_done_result_bounding_drops_oversized_json_and_marks_truncated() {
+        let huge = json!({ "payload": "a".repeat(4096) });
+        let (bounded_result, bounded_repr, was_truncated) =
+            bound_done_result_and_repr(Some(huge), Some("preview".to_owned()), 128);
+        assert_eq!(bounded_result, None);
+        assert_eq!(bounded_repr.as_deref(), Some("preview"));
+        assert!(was_truncated);
+
+        let small = json!({ "ok": true, "value": 42 });
+        let (kept_result, kept_repr, kept_truncated) =
+            bound_done_result_and_repr(Some(small.clone()), Some("42".to_owned()), 128);
+        assert_eq!(kept_result, Some(small));
+        assert_eq!(kept_repr.as_deref(), Some("42"));
+        assert!(!kept_truncated);
     }
 }

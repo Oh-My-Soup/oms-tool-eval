@@ -249,6 +249,21 @@ impl ExprValue {
         }
     }
 
+    /// Convert into [`serde_json::Value`] only if its compact UTF-8 JSON encoding fits within
+    /// `max_bytes`, failing fast without allocating an oversized JSON string.
+    pub(crate) fn to_json_bounded(
+        &self,
+        max_bytes: usize,
+        max_depth: usize,
+    ) -> Result<Option<Value>, EvalError> {
+        let mut counter = budget::BoundedUtf8Writer::counting(max_bytes);
+        match budget::write_json_bounded(self, &mut counter, 0, max_depth, "result") {
+            Ok(()) => self.to_json_with_depth(0, max_depth).map(Some),
+            Err(EvalError::ResourceLimitExceeded { .. }) if counter.was_exceeded() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Render a clean human-readable representation for `print(...)` and `result_repr`.
     pub fn display_text(&self) -> String {
         match self {
@@ -257,12 +272,16 @@ impl ExprValue {
         }
     }
 
-    /// Render a bounded human-readable representation without allocating past `max_bytes`.
-    pub(crate) fn display_text_bounded(&self, max_bytes: usize, max_depth: usize) -> String {
+    /// Render a bounded human-readable representation without allocating past `max_bytes`,
+    /// returning `(text, truncated)`.
+    pub(crate) fn display_text_bounded(
+        &self,
+        max_bytes: usize,
+        max_depth: usize,
+    ) -> (String, bool) {
         let mut buffer = BoundedOutputBuffer::new(max_bytes);
         budget::write_display_to_output_buffer(self, &mut buffer, max_depth);
-        let (text, _truncated) = buffer.into_parts();
-        text
+        buffer.into_parts()
     }
 }
 

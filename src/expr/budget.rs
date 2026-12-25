@@ -292,7 +292,9 @@ impl ValueBudget {
 /// Strictly byte-bounded UTF-8 `io::Write` sink that refuses any write past `max_bytes`.
 pub(super) struct BoundedUtf8Writer {
     bytes: Vec<u8>,
+    written: usize,
     max_bytes: usize,
+    retain_bytes: bool,
     exceeded: bool,
 }
 
@@ -300,22 +302,37 @@ impl BoundedUtf8Writer {
     pub(super) const fn new(max_bytes: usize) -> Self {
         Self {
             bytes: Vec::new(),
+            written: 0,
             max_bytes,
+            retain_bytes: true,
+            exceeded: false,
+        }
+    }
+
+    /// Create a zero-allocation byte-counting sink that rejects writes once `max_bytes` is exceeded.
+    pub(super) const fn counting(max_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            written: 0,
+            max_bytes,
+            retain_bytes: false,
             exceeded: false,
         }
     }
 
     pub(super) fn push_str(&mut self, text: &str, op_name: &str) -> Result<(), EvalError> {
-        let next_len = self
-            .bytes
-            .len()
-            .checked_add(text.len())
-            .ok_or_else(|| self.limit_error(op_name))?;
+        let Some(next_len) = self.written.checked_add(text.len()) else {
+            self.exceeded = true;
+            return Err(self.limit_error(op_name));
+        };
         if next_len > self.max_bytes {
             self.exceeded = true;
             return Err(self.limit_error(op_name));
         }
-        self.bytes.extend_from_slice(text.as_bytes());
+        self.written = next_len;
+        if self.retain_bytes {
+            self.bytes.extend_from_slice(text.as_bytes());
+        }
         Ok(())
     }
 
@@ -341,7 +358,7 @@ impl BoundedUtf8Writer {
 
 impl io::Write for BoundedUtf8Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Some(next_len) = self.bytes.len().checked_add(buf.len()) else {
+        let Some(next_len) = self.written.checked_add(buf.len()) else {
             self.exceeded = true;
             return Err(io::Error::other("bounded string limit exceeded"));
         };
@@ -349,7 +366,10 @@ impl io::Write for BoundedUtf8Writer {
             self.exceeded = true;
             return Err(io::Error::other("bounded string limit exceeded"));
         }
-        self.bytes.extend_from_slice(buf);
+        self.written = next_len;
+        if self.retain_bytes {
+            self.bytes.extend_from_slice(buf);
+        }
         Ok(buf.len())
     }
 

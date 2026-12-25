@@ -1,5 +1,7 @@
 //! UTF-8-safe bounded output capture and truncation helpers (`CS-36`, `CS-37`).
 
+use std::io;
+
 /// Truncation suffix appended when output exceeds its byte cap.
 pub const TRUNCATION_NOTICE: &str = "\n... [output truncated]";
 
@@ -145,4 +147,46 @@ pub(crate) fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
         boundary = boundary.saturating_sub(1);
     }
     boundary
+}
+
+struct BoundedByteCounter {
+    written: usize,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl BoundedByteCounter {
+    const fn new(max_bytes: usize) -> Self {
+        Self {
+            written: 0,
+            max_bytes,
+            exceeded: false,
+        }
+    }
+}
+
+impl io::Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Some(next) = self.written.checked_add(buf.len()) else {
+            self.exceeded = true;
+            return Err(io::Error::other("serialized byte limit exceeded"));
+        };
+        if next > self.max_bytes {
+            self.exceeded = true;
+            return Err(io::Error::other("serialized byte limit exceeded"));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Return `true` iff compact UTF-8 JSON serialization of `value` fits within `max_bytes`
+/// without allocating the serialized JSON string.
+pub(crate) fn json_value_fits_within_bytes(value: &serde_json::Value, max_bytes: usize) -> bool {
+    let mut counter = BoundedByteCounter::new(max_bytes);
+    serde_json::to_writer(&mut counter, value).is_ok() && !counter.exceeded
 }

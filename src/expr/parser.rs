@@ -75,6 +75,106 @@ pub(super) enum Expr {
     },
 }
 
+impl Expr {
+    fn has_non_null_children(&self) -> bool {
+        match self {
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::String(_)
+            | Self::Ident(_) => false,
+            Self::Array(items) | Self::Call { args: items, .. } => !items.is_empty(),
+            Self::Object(entries) => !entries.is_empty(),
+            Self::Unary { operand, .. }
+            | Self::Member {
+                target: operand, ..
+            } => !matches!(operand.as_ref(), Self::Null),
+            Self::Binary { left, right, .. }
+            | Self::Index {
+                target: left,
+                index: right,
+            } => !matches!(left.as_ref(), Self::Null) || !matches!(right.as_ref(), Self::Null),
+            Self::Conditional {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                !matches!(condition.as_ref(), Self::Null)
+                    || !matches!(then_branch.as_ref(), Self::Null)
+                    || !matches!(else_branch.as_ref(), Self::Null)
+            }
+        }
+    }
+
+    fn take_children(&mut self, stack: &mut Vec<Self>) {
+        let mut push_non_null = |child: Self| {
+            if !matches!(child, Self::Null) {
+                stack.push(child);
+            }
+        };
+        match self {
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::String(_)
+            | Self::Ident(_) => {}
+            Self::Array(items) | Self::Call { args: items, .. } => {
+                stack.append(items);
+            }
+            Self::Object(entries) => {
+                for (_key, value) in entries.drain(..) {
+                    push_non_null(value);
+                }
+            }
+            Self::Unary { operand, .. }
+            | Self::Member {
+                target: operand, ..
+            } => {
+                push_non_null(std::mem::replace(operand.as_mut(), Self::Null));
+            }
+            Self::Binary { left, right, .. }
+            | Self::Index {
+                target: left,
+                index: right,
+            } => {
+                push_non_null(std::mem::replace(left.as_mut(), Self::Null));
+                push_non_null(std::mem::replace(right.as_mut(), Self::Null));
+            }
+            Self::Conditional {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                push_non_null(std::mem::replace(condition.as_mut(), Self::Null));
+                push_non_null(std::mem::replace(then_branch.as_mut(), Self::Null));
+                push_non_null(std::mem::replace(else_branch.as_mut(), Self::Null));
+            }
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if !self.has_non_null_children() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.take_children(&mut stack);
+        while let Some(mut node) = stack.pop() {
+            if node.has_non_null_children() {
+                node.take_children(&mut stack);
+            }
+        }
+    }
+}
+
+struct ParsedExpr {
+    expr: Expr,
+    depth: usize,
+}
+
 pub(super) fn parse_program(tokens: &[Token], max_depth: usize) -> Result<Vec<Stmt>, EvalError> {
     let mut parser = Parser {
         tokens,
@@ -120,7 +220,7 @@ impl Parser<'_> {
             self.advance();
             let name = self.expect_ident()?;
             self.expect_kind(&TokenKind::Eq)?;
-            let value = self.parse_expr()?;
+            let value = self.parse_expr()?.expr;
             return Ok(Stmt::Bind { name, value });
         }
 
@@ -128,17 +228,16 @@ impl Parser<'_> {
             if matches!(self.peek_kind_at(1), TokenKind::Eq) {
                 self.advance();
                 self.advance();
-                let value = self.parse_expr()?;
+                let value = self.parse_expr()?.expr;
                 return Ok(Stmt::Bind { name, value });
             }
         }
 
-        Ok(Stmt::Expr(self.parse_expr()?))
+        Ok(Stmt::Expr(self.parse_expr()?.expr))
     }
 
-    fn enter_depth(&mut self) -> Result<(), EvalError> {
-        self.depth = self.depth.saturating_add(1);
-        if self.depth > self.max_depth {
+    fn check_ast_depth(&self, ast_depth: usize) -> Result<(), EvalError> {
+        if ast_depth > self.max_depth {
             return Err(EvalError::ResourceLimitExceeded {
                 reason: format!(
                     "expression AST nesting exceeded max depth ({})",
@@ -149,34 +248,51 @@ impl Parser<'_> {
         Ok(())
     }
 
+    fn leaf(&self, expr: Expr) -> Result<ParsedExpr, EvalError> {
+        self.check_ast_depth(1)?;
+        Ok(ParsedExpr { expr, depth: 1 })
+    }
+
+    fn enter_depth(&mut self) -> Result<(), EvalError> {
+        self.depth = self.depth.saturating_add(1);
+        self.check_ast_depth(self.depth)
+    }
+
     fn leave_depth(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    fn parse_expr(&mut self) -> Result<Expr, EvalError> {
+    fn parse_expr(&mut self) -> Result<ParsedExpr, EvalError> {
         self.enter_depth()?;
         let parsed = self.parse_pipeline();
         self.leave_depth();
         parsed
     }
 
-    fn parse_pipeline(&mut self) -> Result<Expr, EvalError> {
-        let mut expr = self.parse_conditional()?;
+    fn parse_pipeline(&mut self) -> Result<ParsedExpr, EvalError> {
+        let mut current = self.parse_conditional()?;
         while matches!(self.peek_kind(), TokenKind::PipeGt) {
+            self.check_ast_depth(current.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             let callee = self.expect_ident()?;
-            let mut args = vec![expr];
+            let mut max_arg_depth = current.depth;
+            let mut args = vec![current.expr];
             if matches!(self.peek_kind(), TokenKind::LParen) {
                 self.advance();
-                self.parse_arg_list_into(&mut args)?;
+                self.parse_arg_list_into(&mut args, &mut max_arg_depth)?;
             }
-            expr = Expr::Call { callee, args };
+            let next_depth = max_arg_depth.saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            current = ParsedExpr {
+                expr: Expr::Call { callee, args },
+                depth: next_depth,
+            };
         }
-        Ok(expr)
+        Ok(current)
     }
 
-    fn parse_conditional(&mut self) -> Result<Expr, EvalError> {
+    fn parse_conditional(&mut self) -> Result<ParsedExpr, EvalError> {
         if matches!(self.peek_kind(), TokenKind::If) {
             self.advance();
             let condition = self.parse_or()?;
@@ -202,15 +318,25 @@ impl Parser<'_> {
                 self.expect_kind(&TokenKind::RBrace)?;
                 branch
             };
-            return Ok(Expr::Conditional {
-                condition: Box::new(condition),
-                then_branch: Box::new(then_branch),
-                else_branch: Box::new(else_branch),
+            let next_depth = condition
+                .depth
+                .max(then_branch.depth)
+                .max(else_branch.depth)
+                .saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            return Ok(ParsedExpr {
+                expr: Expr::Conditional {
+                    condition: Box::new(condition.expr),
+                    then_branch: Box::new(then_branch.expr),
+                    else_branch: Box::new(else_branch.expr),
+                },
+                depth: next_depth,
             });
         }
 
         let condition = self.parse_or()?;
         if matches!(self.peek_kind(), TokenKind::Question) {
+            self.check_ast_depth(condition.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             let then_branch = self.parse_expr()?;
@@ -218,67 +344,94 @@ impl Parser<'_> {
             self.expect_kind(&TokenKind::Colon)?;
             self.skip_newlines();
             let else_branch = self.parse_expr()?;
-            return Ok(Expr::Conditional {
-                condition: Box::new(condition),
-                then_branch: Box::new(then_branch),
-                else_branch: Box::new(else_branch),
+            let next_depth = condition
+                .depth
+                .max(then_branch.depth)
+                .max(else_branch.depth)
+                .saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            return Ok(ParsedExpr {
+                expr: Expr::Conditional {
+                    condition: Box::new(condition.expr),
+                    then_branch: Box::new(then_branch.expr),
+                    else_branch: Box::new(else_branch.expr),
+                },
+                depth: next_depth,
             });
         }
         Ok(condition)
     }
 
-    fn parse_or(&mut self) -> Result<Expr, EvalError> {
-        let mut expr = self.parse_and()?;
+    fn parse_or(&mut self) -> Result<ParsedExpr, EvalError> {
+        let mut current = self.parse_and()?;
         while matches!(self.peek_kind(), TokenKind::Or) {
+            self.check_ast_depth(current.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             let right = self.parse_and()?;
-            expr = Expr::Binary {
-                op: BinaryOp::Or,
-                left: Box::new(expr),
-                right: Box::new(right),
+            let next_depth = current.depth.max(right.depth).saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            current = ParsedExpr {
+                expr: Expr::Binary {
+                    op: BinaryOp::Or,
+                    left: Box::new(current.expr),
+                    right: Box::new(right.expr),
+                },
+                depth: next_depth,
             };
         }
-        Ok(expr)
+        Ok(current)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, EvalError> {
-        let mut expr = self.parse_equality()?;
+    fn parse_and(&mut self) -> Result<ParsedExpr, EvalError> {
+        let mut current = self.parse_equality()?;
         while matches!(self.peek_kind(), TokenKind::And) {
+            self.check_ast_depth(current.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             let right = self.parse_equality()?;
-            expr = Expr::Binary {
-                op: BinaryOp::And,
-                left: Box::new(expr),
-                right: Box::new(right),
+            let next_depth = current.depth.max(right.depth).saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            current = ParsedExpr {
+                expr: Expr::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(current.expr),
+                    right: Box::new(right.expr),
+                },
+                depth: next_depth,
             };
         }
-        Ok(expr)
+        Ok(current)
     }
 
-    fn parse_equality(&mut self) -> Result<Expr, EvalError> {
-        let mut expr = self.parse_comparison()?;
+    fn parse_equality(&mut self) -> Result<ParsedExpr, EvalError> {
+        let mut current = self.parse_comparison()?;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::EqEq => BinaryOp::Eq,
                 TokenKind::BangEq => BinaryOp::Ne,
                 _ => break,
             };
+            self.check_ast_depth(current.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             let right = self.parse_comparison()?;
-            expr = Expr::Binary {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
+            let next_depth = current.depth.max(right.depth).saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            current = ParsedExpr {
+                expr: Expr::Binary {
+                    op,
+                    left: Box::new(current.expr),
+                    right: Box::new(right.expr),
+                },
+                depth: next_depth,
             };
         }
-        Ok(expr)
+        Ok(current)
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr, EvalError> {
-        let mut expr = self.parse_additive()?;
+    fn parse_comparison(&mut self) -> Result<ParsedExpr, EvalError> {
+        let mut current = self.parse_additive()?;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::Lt => BinaryOp::Lt,
@@ -287,40 +440,52 @@ impl Parser<'_> {
                 TokenKind::GtEq => BinaryOp::Ge,
                 _ => break,
             };
+            self.check_ast_depth(current.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             let right = self.parse_additive()?;
-            expr = Expr::Binary {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
+            let next_depth = current.depth.max(right.depth).saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            current = ParsedExpr {
+                expr: Expr::Binary {
+                    op,
+                    left: Box::new(current.expr),
+                    right: Box::new(right.expr),
+                },
+                depth: next_depth,
             };
         }
-        Ok(expr)
+        Ok(current)
     }
 
-    fn parse_additive(&mut self) -> Result<Expr, EvalError> {
-        let mut expr = self.parse_multiplicative()?;
+    fn parse_additive(&mut self) -> Result<ParsedExpr, EvalError> {
+        let mut current = self.parse_multiplicative()?;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::Plus => BinaryOp::Add,
                 TokenKind::Minus => BinaryOp::Sub,
                 _ => break,
             };
+            self.check_ast_depth(current.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             let right = self.parse_multiplicative()?;
-            expr = Expr::Binary {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
+            let next_depth = current.depth.max(right.depth).saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            current = ParsedExpr {
+                expr: Expr::Binary {
+                    op,
+                    left: Box::new(current.expr),
+                    right: Box::new(right.expr),
+                },
+                depth: next_depth,
             };
         }
-        Ok(expr)
+        Ok(current)
     }
 
-    fn parse_multiplicative(&mut self) -> Result<Expr, EvalError> {
-        let mut expr = self.parse_power()?;
+    fn parse_multiplicative(&mut self) -> Result<ParsedExpr, EvalError> {
+        let mut current = self.parse_power()?;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::Star => BinaryOp::Mul,
@@ -329,36 +494,49 @@ impl Parser<'_> {
                 TokenKind::Percent => BinaryOp::Rem,
                 _ => break,
             };
+            self.check_ast_depth(current.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             let right = self.parse_power()?;
-            expr = Expr::Binary {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
+            let next_depth = current.depth.max(right.depth).saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            current = ParsedExpr {
+                expr: Expr::Binary {
+                    op,
+                    left: Box::new(current.expr),
+                    right: Box::new(right.expr),
+                },
+                depth: next_depth,
             };
         }
-        Ok(expr)
+        Ok(current)
     }
 
-    fn parse_power(&mut self) -> Result<Expr, EvalError> {
+    fn parse_power(&mut self) -> Result<ParsedExpr, EvalError> {
         let base = self.parse_unary()?;
         if matches!(self.peek_kind(), TokenKind::StarStar) {
+            self.check_ast_depth(base.depth.saturating_add(1))?;
             self.advance();
             self.skip_newlines();
             self.enter_depth()?;
             let exponent = self.parse_power();
             self.leave_depth();
-            return Ok(Expr::Binary {
-                op: BinaryOp::Pow,
-                left: Box::new(base),
-                right: Box::new(exponent?),
+            let exponent = exponent?;
+            let next_depth = base.depth.max(exponent.depth).saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            return Ok(ParsedExpr {
+                expr: Expr::Binary {
+                    op: BinaryOp::Pow,
+                    left: Box::new(base.expr),
+                    right: Box::new(exponent.expr),
+                },
+                depth: next_depth,
             });
         }
         Ok(base)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr, EvalError> {
+    fn parse_unary(&mut self) -> Result<ParsedExpr, EvalError> {
         let op = match self.peek_kind() {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Plus => Some(UnaryOp::Pos),
@@ -370,78 +548,105 @@ impl Parser<'_> {
             self.enter_depth()?;
             let operand = self.parse_unary();
             self.leave_depth();
-            return Ok(Expr::Unary {
-                op: unary_op,
-                operand: Box::new(operand?),
+            let operand = operand?;
+            let next_depth = operand.depth.saturating_add(1);
+            self.check_ast_depth(next_depth)?;
+            return Ok(ParsedExpr {
+                expr: Expr::Unary {
+                    op: unary_op,
+                    operand: Box::new(operand.expr),
+                },
+                depth: next_depth,
             });
         }
         self.parse_postfix()
     }
 
-    fn parse_postfix(&mut self) -> Result<Expr, EvalError> {
-        let mut expr = self.parse_primary()?;
+    fn parse_postfix(&mut self) -> Result<ParsedExpr, EvalError> {
+        let mut current = self.parse_primary()?;
         loop {
             match self.peek_kind() {
                 TokenKind::Dot => {
+                    let next_depth = current.depth.saturating_add(1);
+                    self.check_ast_depth(next_depth)?;
                     self.advance();
                     let field = self.expect_ident()?;
-                    expr = Expr::Member {
-                        target: Box::new(expr),
-                        field,
+                    current = ParsedExpr {
+                        expr: Expr::Member {
+                            target: Box::new(current.expr),
+                            field,
+                        },
+                        depth: next_depth,
                     };
                 }
                 TokenKind::LBracket => {
+                    self.check_ast_depth(current.depth.saturating_add(1))?;
                     self.advance();
                     self.skip_newlines();
                     let index = self.parse_expr()?;
                     self.skip_newlines();
                     self.expect_kind(&TokenKind::RBracket)?;
-                    expr = Expr::Index {
-                        target: Box::new(expr),
-                        index: Box::new(index),
+                    let next_depth = current.depth.max(index.depth).saturating_add(1);
+                    self.check_ast_depth(next_depth)?;
+                    current = ParsedExpr {
+                        expr: Expr::Index {
+                            target: Box::new(current.expr),
+                            index: Box::new(index.expr),
+                        },
+                        depth: next_depth,
                     };
                 }
                 _ => break,
             }
         }
-        Ok(expr)
+        Ok(current)
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, EvalError> {
+    fn parse_primary(&mut self) -> Result<ParsedExpr, EvalError> {
         match self.peek_kind().clone() {
             TokenKind::Null => {
                 self.advance();
-                Ok(Expr::Null)
+                self.leaf(Expr::Null)
             }
             TokenKind::True => {
                 self.advance();
-                Ok(Expr::Bool(true))
+                self.leaf(Expr::Bool(true))
             }
             TokenKind::False => {
                 self.advance();
-                Ok(Expr::Bool(false))
+                self.leaf(Expr::Bool(false))
             }
             TokenKind::Int(val) => {
                 self.advance();
-                Ok(Expr::Int(val))
+                self.leaf(Expr::Int(val))
             }
             TokenKind::Float(val) => {
                 self.advance();
-                Ok(Expr::Float(val))
+                self.leaf(Expr::Float(val))
             }
             TokenKind::String(text) => {
                 self.advance();
-                Ok(Expr::String(text))
+                self.leaf(Expr::String(text))
             }
             TokenKind::Ident(name) => {
                 self.advance();
                 if matches!(self.peek_kind(), TokenKind::LParen) {
                     self.advance();
                     let mut args = Vec::new();
-                    self.parse_arg_list_into(&mut args)?;
-                    Ok(Expr::Call { callee: name, args })
+                    let mut max_arg_depth: usize = 0;
+                    self.parse_arg_list_into(&mut args, &mut max_arg_depth)?;
+                    let depth = if args.is_empty() {
+                        1
+                    } else {
+                        max_arg_depth.saturating_add(1)
+                    };
+                    self.check_ast_depth(depth)?;
+                    Ok(ParsedExpr {
+                        expr: Expr::Call { callee: name, args },
+                        depth,
+                    })
                 } else {
-                    Ok(Expr::Ident(name))
+                    self.leaf(Expr::Ident(name))
                 }
             }
             TokenKind::LParen => {
@@ -461,14 +666,20 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_arg_list_into(&mut self, args: &mut Vec<Expr>) -> Result<(), EvalError> {
+    fn parse_arg_list_into(
+        &mut self,
+        args: &mut Vec<Expr>,
+        max_arg_depth: &mut usize,
+    ) -> Result<(), EvalError> {
         self.skip_newlines();
         if matches!(self.peek_kind(), TokenKind::RParen) {
             self.advance();
             return Ok(());
         }
         loop {
-            args.push(self.parse_expr()?);
+            let parsed = self.parse_expr()?;
+            *max_arg_depth = (*max_arg_depth).max(parsed.depth);
+            args.push(parsed.expr);
             self.skip_newlines();
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.advance();
@@ -484,16 +695,19 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_array_literal(&mut self) -> Result<Expr, EvalError> {
+    fn parse_array_literal(&mut self) -> Result<ParsedExpr, EvalError> {
         self.expect_kind(&TokenKind::LBracket)?;
         self.skip_newlines();
         let mut items = Vec::new();
         if matches!(self.peek_kind(), TokenKind::RBracket) {
             self.advance();
-            return Ok(Expr::Array(items));
+            return self.leaf(Expr::Array(items));
         }
+        let mut max_item_depth: usize = 0;
         loop {
-            items.push(self.parse_expr()?);
+            let parsed = self.parse_expr()?;
+            max_item_depth = max_item_depth.max(parsed.depth);
+            items.push(parsed.expr);
             self.skip_newlines();
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.advance();
@@ -507,17 +721,23 @@ impl Parser<'_> {
                 break;
             }
         }
-        Ok(Expr::Array(items))
+        let depth = max_item_depth.saturating_add(1);
+        self.check_ast_depth(depth)?;
+        Ok(ParsedExpr {
+            expr: Expr::Array(items),
+            depth,
+        })
     }
 
-    fn parse_object_literal(&mut self) -> Result<Expr, EvalError> {
+    fn parse_object_literal(&mut self) -> Result<ParsedExpr, EvalError> {
         self.expect_kind(&TokenKind::LBrace)?;
         self.skip_newlines();
         let mut entries = Vec::new();
         if matches!(self.peek_kind(), TokenKind::RBrace) {
             self.advance();
-            return Ok(Expr::Object(entries));
+            return self.leaf(Expr::Object(entries));
         }
+        let mut max_value_depth: usize = 0;
         loop {
             let key = match self.peek_kind().clone() {
                 TokenKind::String(text) | TokenKind::Ident(text) => {
@@ -534,8 +754,9 @@ impl Parser<'_> {
             self.skip_newlines();
             self.expect_kind(&TokenKind::Colon)?;
             self.skip_newlines();
-            let value = self.parse_expr()?;
-            entries.push((key, value));
+            let parsed = self.parse_expr()?;
+            max_value_depth = max_value_depth.max(parsed.depth);
+            entries.push((key, parsed.expr));
             self.skip_newlines();
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.advance();
@@ -549,7 +770,12 @@ impl Parser<'_> {
                 break;
             }
         }
-        Ok(Expr::Object(entries))
+        let depth = max_value_depth.saturating_add(1);
+        self.check_ast_depth(depth)?;
+        Ok(ParsedExpr {
+            expr: Expr::Object(entries),
+            depth,
+        })
     }
 
     fn skip_separators(&mut self) {
@@ -612,5 +838,48 @@ impl Parser<'_> {
                 self.peek_offset()
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BinaryOp, Expr};
+
+    #[test]
+    fn iterative_expr_drop_tears_down_deep_chains_without_stack_overflow() {
+        let handle = std::thread::Builder::new()
+            .name("expr-iterative-drop".to_owned())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let mut member_chain = Expr::Ident("root".to_owned());
+                for _ in 0..40_000 {
+                    member_chain = Expr::Member {
+                        target: Box::new(member_chain),
+                        field: "next".to_owned(),
+                    };
+                }
+                drop(member_chain);
+
+                let mut binary_chain = Expr::Int(1);
+                for _ in 0..40_000 {
+                    binary_chain = Expr::Binary {
+                        op: BinaryOp::Add,
+                        left: Box::new(binary_chain),
+                        right: Box::new(Expr::Int(1)),
+                    };
+                }
+                drop(binary_chain);
+
+                let mut call_chain = Expr::Int(1);
+                for _ in 0..40_000 {
+                    call_chain = Expr::Call {
+                        callee: "abs".to_owned(),
+                        args: vec![call_chain],
+                    };
+                }
+                drop(call_chain);
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }
