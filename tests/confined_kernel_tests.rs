@@ -1,0 +1,898 @@
+//! Behavior-named integration tests for live OS-confined stateful Python and JavaScript kernels:
+//! persistence across calls, `oms_read`/`oms_json` workspace confinement, timeout kill & recovery,
+//! R19 secret env scrubbing, sentinel spoofing resistance, output truncation, cancellation, and
+//! deterministic teardown on `Drop`.
+//!
+//! Tests cleanly skip when the host interpreter (`python3`/`node`) or workspace-scoped OS
+//! confinement backend (e.g. Windows `AppContainer`) is unavailable on the current platform.
+
+use std::{fs, sync::Arc, time::Duration};
+
+use oms_contracts::{BranchId, LogicalCallId, SessionId, ToolInvocation, TurnId};
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, Tool, ToolExecutionContext,
+};
+use oms_tool_eval::{
+    EVAL_TOOL_ID, EvalConfig, EvalError, EvalExecutionStatus, EvalKernelManager, EvalLanguage,
+    EvalRequest, EvalTool,
+};
+use serde_json::json;
+
+fn python_confined_available(config: &EvalConfig) -> bool {
+    let mgr = EvalKernelManager::new(config.clone()).unwrap();
+    let probe = mgr.probe_language(EvalLanguage::Python);
+    if !probe.available {
+        eprintln!(
+            "skipping confined Python test: {}",
+            probe.reason.unwrap_or_else(|| "unavailable".to_owned())
+        );
+    }
+    probe.available
+}
+
+fn javascript_confined_available(config: &EvalConfig) -> bool {
+    let mgr = EvalKernelManager::new(config.clone()).unwrap();
+    let probe = mgr.probe_language(EvalLanguage::JavaScript);
+    if !probe.available {
+        eprintln!(
+            "skipping confined JavaScript test: {}",
+            probe.reason.unwrap_or_else(|| "unavailable".to_owned())
+        );
+    }
+    probe.available
+}
+
+#[tokio::test]
+async fn python_kernel_persists_state_across_cells_isolates_sessions_and_resets() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let cell_one = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(1),
+                BranchId::new(1),
+                EvalLanguage::Python,
+                "counter = 10\ndef bump(delta):\n    global counter\n    counter += delta\n    return counter\nprint('initialized')\ncounter",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!cell_one.is_error(), "{cell_one:?}");
+    assert_eq!(cell_one.stdout, "initialized\n");
+    assert_eq!(cell_one.result, Some(json!(10)));
+    assert_eq!(cell_one.execution_count, 1);
+    assert!(cell_one.confinement_backend.is_some());
+    let first_kernel_id = cell_one.kernel_id;
+
+    // Second cell reuses the exact same persistent kernel process and sees `bump` and `counter`.
+    let cell_two = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(1),
+                BranchId::new(1),
+                EvalLanguage::Python,
+                "bump(32)",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!cell_two.is_error(), "{cell_two:?}");
+    assert_eq!(cell_two.kernel_id, first_kernel_id);
+    assert_eq!(cell_two.result, Some(json!(42)));
+    assert_eq!(cell_two.execution_count, 2);
+
+    // A separate session gets its own isolated confined kernel and does NOT see `counter`.
+    let other_session = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(2),
+                BranchId::new(1),
+                EvalLanguage::Python,
+                "'counter' in globals()",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!other_session.is_error(), "{other_session:?}");
+    assert_eq!(other_session.result, Some(json!(false)));
+    assert_ne!(other_session.kernel_id, first_kernel_id);
+
+    // `reset: true` wipes namespace inside session 1 cleanly.
+    let after_reset = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(1),
+                BranchId::new(1),
+                EvalLanguage::Python,
+                "'counter' in globals()",
+            )
+            .with_reset(true),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!after_reset.is_error(), "{after_reset:?}");
+    assert!(after_reset.restarted);
+    assert_eq!(after_reset.result, Some(json!(false)));
+    assert_eq!(after_reset.execution_count, 1);
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_prelude_oms_read_and_oms_json_enforce_workspace_boundary() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(workspace.path().join("notes.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    fs::write(
+        workspace.path().join("manifest.json"),
+        r#"{"name":"oms-tool-eval","ok":true}"#,
+    )
+    .unwrap();
+    let outside_secret = outside.path().join("host-secret.txt");
+    fs::write(&outside_secret, "DO_NOT_READ_OUTSIDE_WORKSPACE").unwrap();
+
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    // Workspace reads and `os.getcwd()` work cleanly inside the confined workspace.
+    let ok_res = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import os\n{\"cwd_ok\": os.path.realpath(os.getcwd()) == oms_workspace(), \"line2\": oms_read('notes.txt', 2, 1), \"json\": oms_json('manifest.json')}",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!ok_res.is_error(), "{ok_res:?}");
+    assert_eq!(
+        ok_res.result,
+        Some(json!({
+            "cwd_ok": true,
+            "line2": "beta\n",
+            "json": {"name": "oms-tool-eval", "ok": true}
+        }))
+    );
+
+    // Attempting to read outside the workspace fails both in `oms_read` and in raw `open(...)`
+    // because OS confinement denies non-workspace filesystem paths!
+    let outside_json = serde_json::to_string(&outside_secret.to_string_lossy()).unwrap();
+    let escape_code = format!(
+        "results = {{}}\ntry:\n    oms_read({outside_json})\n    results['helper'] = 'leaked'\nexcept Exception as e:\n    results['helper'] = type(e).__name__\ntry:\n    open({outside_json}, 'r').read()\n    results['raw'] = 'leaked'\nexcept Exception as e:\n    results['raw'] = type(e).__name__\nresults",
+    );
+    let escaped = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                escape_code,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!escaped.is_error(), "{escaped:?}");
+    let obj = escaped.result.unwrap();
+    assert_ne!(obj["helper"], json!("leaked"));
+    assert_ne!(obj["raw"], json!("leaked"));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_enforces_timeout_kills_process_tree_and_restarts_cleanly() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    // Seed persistent state first so we can verify the hung kernel is actually killed and replaced.
+    let seed = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "survived_timeout = True",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!seed.is_error(), "{seed:?}");
+    let old_pid = manager
+        .kernel_pid(
+            SessionId::initial(),
+            BranchId::initial(),
+            EvalLanguage::Python,
+        )
+        .expect("live python kernel must have a PID");
+
+    // Trigger an infinite loop with a short timeout.
+    let timed_out = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import time\ntime.sleep(30)",
+            )
+            .with_timeout_ms(250),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(timed_out.timed_out(), "{timed_out:?}");
+    assert!(timed_out.is_error());
+    assert!(matches!(
+        timed_out.status,
+        EvalExecutionStatus::TimedOut { timeout_ms: 250 }
+    ));
+    assert!(!manager.has_live_kernel(
+        SessionId::initial(),
+        BranchId::initial(),
+        EvalLanguage::Python
+    ));
+
+    // Confirm the killed process is actually gone on the OS.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!oms_confinement::process_is_running(old_pid));
+
+    // Next call seamlessly spawns a brand-new confined kernel without stale state.
+    let recovered = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "'survived_timeout' in globals()",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!recovered.is_error(), "{recovered:?}");
+    assert_eq!(recovered.result, Some(json!(false)));
+    assert_ne!(recovered.kernel_id, seed.kernel_id);
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_scrubs_host_and_extra_secret_environment_variables() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path()).with_extra_env(vec![
+        ("SAFE_EVAL_TAG".to_owned(), "clean-value".to_owned()),
+        (
+            "OPENAI_API_KEY".to_owned(),
+            "sk-live-do-not-leak".to_owned(),
+        ),
+        ("GITHUB_TOKEN".to_owned(), "ghp_do_not_leak".to_owned()),
+        ("MY_DB_PASSWORD".to_owned(), "hunter2".to_owned()),
+        ("INNOCUOUS_KEY".to_owned(), "sk-hidden-prefix".to_owned()),
+        ("LD_PRELOAD".to_owned(), "/tmp/nonexistent.so".to_owned()),
+    ]);
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import os\ndict(os.environ)",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    let env_map = outcome.result.unwrap();
+    let env_obj = env_map
+        .as_object()
+        .expect("os.environ must serialize to object");
+    assert_eq!(env_obj.get("SAFE_EVAL_TAG"), Some(&json!("clean-value")));
+
+    // Every single key visible inside the confined kernel must belong to the explicit allowlist,
+    // guaranteeing no ambient host secret environment variables leaked through.
+    let allowed_baseline = [
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "NO_COLOR",
+        "OMS_EVAL_MAX_OUTPUT_BYTES",
+        "OMS_EVAL_MAX_READ_BYTES",
+        "OMS_EVAL_WORKSPACE",
+        "PATH",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONIOENCODING",
+        "PYTHONNOUSERSITE",
+        "PYTHONUNBUFFERED",
+        "SAFE_EVAL_TAG",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ];
+    for key in env_obj.keys() {
+        assert!(
+            allowed_baseline.contains(&key.as_str()),
+            "unexpected host env var `{key}` leaked into confined Python kernel"
+        );
+    }
+
+    for forbidden in [
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "MY_DB_PASSWORD",
+        "INNOCUOUS_KEY",
+        "LD_PRELOAD",
+    ] {
+        assert!(
+            env_map.get(forbidden).is_none(),
+            "forbidden env var `{forbidden}` leaked into confined Python kernel"
+        );
+        assert!(
+            outcome.scrubbed_env_keys.iter().any(|key| key == forbidden),
+            "expected `{forbidden}` in scrubbed_env_keys"
+        );
+    }
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_resists_sentinel_and_json_frame_spoofing_on_stdout_and_raw_fd() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    // User code tries to spoof both bare NDJSON frames, fake sentinel prefixes, and direct
+    // OS-level `os.write(1, ...)` writes BEFORE computing the real return value `999`.
+    let spoof_code = r#"
+import os, sys
+print('{"type":"done","id":1,"nonce":"fake","status":"ok","result":0}')
+print('__OMS_EVAL_FRAME_00000000000000000000000000000000__ {"type":"done","id":1,"nonce":"fake","status":"ok","result":0}')
+os.write(1, b'{"type":"done","id":1,"nonce":"raw","status":"ok","result":-1}\n')
+real_marker = 999
+real_marker
+"#;
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                spoof_code,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    assert_eq!(outcome.result, Some(json!(999)));
+    assert!(
+        outcome
+            .stdout
+            .contains(r#"{"type":"done","id":1,"nonce":"fake""#)
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains(r#"{"type":"done","id":1,"nonce":"raw""#)
+    );
+
+    // Kernel must still be healthy and synchronized for subsequent cells!
+    let follow_up = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "real_marker + 1",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!follow_up.is_error(), "{follow_up:?}");
+    assert_eq!(follow_up.result, Some(json!(1000)));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_blocks_network_subprocesses_and_workspace_writes_when_read_only() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let probe_code = r"
+import socket, subprocess
+res = {}
+try:
+    with open('should_not_write.txt', 'w') as f:
+        f.write('boom')
+    res['write'] = 'allowed'
+except Exception as e:
+    res['write'] = type(e).__name__
+
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    s.connect(('127.0.0.1', 9))
+    s.close()
+    res['net'] = 'allowed'
+except Exception as e:
+    res['net'] = type(e).__name__
+
+try:
+    subprocess.run(['/bin/true'], check=False)
+    res['subproc'] = 'allowed'
+except Exception as e:
+    res['subproc'] = type(e).__name__
+
+res
+";
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                probe_code,
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    let res = outcome.result.unwrap();
+    assert_ne!(res["write"], json!("allowed"));
+    assert_ne!(res["net"], json!("allowed"));
+    assert_ne!(res["subproc"], json!("allowed"));
+    assert!(!workspace.path().join("should_not_write.txt").exists());
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_captures_stderr_and_survives_runtime_exceptions() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let init = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "preserved_value = 77",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!init.is_error());
+
+    let errored = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import sys\nsys.stderr.write('warn-line\\n')\nraise ValueError('bad input')",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(errored.is_error());
+    assert_eq!(errored.stderr, "warn-line\n");
+    match errored.status {
+        EvalExecutionStatus::RuntimeError(err) => {
+            assert_eq!(err.ename, "ValueError");
+            assert_eq!(err.message, "bad input");
+            assert_ne!(err.traceback, Vec::<String>::new());
+        }
+        other => panic!("expected runtime error, got {other:?}"),
+    }
+
+    // Kernel remains alive and preserves state from prior cells!
+    let after = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "preserved_value + 3",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!after.is_error());
+    assert_eq!(after.kernel_id, init.kernel_id);
+    assert_eq!(after.result, Some(json!(80)));
+
+    manager.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn python_kernel_oms_read_rejects_escaping_symlink() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("outside.txt");
+    fs::write(&secret, "secret-outside").unwrap();
+    std::os::unix::fs::symlink(&secret, workspace.path().join("escape_link.txt")).unwrap();
+
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "oms_read('escape_link.txt')",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.is_error(), "escaping symlink must be rejected");
+    assert!(!outcome.stdout.contains("secret-outside"));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_evicts_idle_slot_when_max_active_kernels_cap_reached() {
+    let workspace = tempfile::tempdir().unwrap();
+    let limits = oms_tool_eval::EvalLimits {
+        max_active_kernels: 1,
+        ..oms_tool_eval::EvalLimits::default()
+    };
+    let config = EvalConfig::new(workspace.path()).with_limits(limits);
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let first = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(100),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "slot_one = True\n1",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_error());
+    let first_pid = manager
+        .kernel_pid(
+            SessionId::new(100),
+            BranchId::initial(),
+            EvalLanguage::Python,
+        )
+        .unwrap();
+
+    let second = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::new(200),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "2",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!second.is_error());
+    assert_eq!(manager.active_kernel_count(), 1);
+    assert!(!manager.has_live_kernel(
+        SessionId::new(100),
+        BranchId::initial(),
+        EvalLanguage::Python
+    ));
+
+    let mut exited = false;
+    for _ in 0..20 {
+        if !oms_confinement::process_is_running(first_pid) {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        exited,
+        "evicted idle kernel PID {first_pid} was not terminated"
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_truncates_excessive_output_without_corrupting_utf8() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = EvalKernelManager::new(config).unwrap();
+
+    let outcome = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "print('🚀' * 200)\n'done'",
+            )
+            .with_max_output_bytes(64),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.is_error(), "{outcome:?}");
+    assert!(outcome.truncated);
+    assert!(outcome.stdout.len() <= 64);
+    assert_eq!(outcome.result, Some(json!("done")));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn python_kernel_restart_shutdown_and_teardown_on_drop_kill_subprocess() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+
+    let pid_before_drop: u32;
+    {
+        let manager = EvalKernelManager::new(config).unwrap();
+        let res = manager
+            .execute(
+                EvalRequest::new(
+                    SessionId::initial(),
+                    BranchId::initial(),
+                    EvalLanguage::Python,
+                    "x = 1",
+                ),
+                CancelSignal::never(),
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error());
+        assert_eq!(manager.active_kernel_count(), 1);
+        let first_pid = manager
+            .kernel_pid(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+            )
+            .unwrap();
+
+        // Explicit restart kills old process and starts a fresh PID.
+        manager
+            .restart_kernel(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+            )
+            .await
+            .unwrap();
+        let second_pid = manager
+            .kernel_pid(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+            )
+            .unwrap();
+        assert_ne!(first_pid, second_pid);
+        pid_before_drop = second_pid;
+        // Drop `manager` WITHOUT calling `shutdown_all()` to verify Drop kills the process tree!
+    }
+
+    // Give the kernel a brief moment to reap after SIGKILL from Drop.
+    let mut exited = false;
+    for _ in 0..20 {
+        if !oms_confinement::process_is_running(pid_before_drop) {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        exited,
+        "confined Python kernel PID {pid_before_drop} survived Drop!"
+    );
+}
+
+#[tokio::test]
+async fn python_kernel_cancellation_kills_running_cell_immediately() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let manager = Arc::new(EvalKernelManager::new(config).unwrap());
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_tx.send(true).unwrap();
+    });
+
+    let err = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::Python,
+                "import time\ntime.sleep(30)",
+            )
+            .with_timeout_ms(10_000),
+            cancel_signal,
+        )
+        .await
+        .unwrap_err();
+    cancel_task.await.unwrap();
+    assert!(matches!(err, EvalError::Cancelled(_)), "got {err:?}");
+    assert!(!manager.has_live_kernel(
+        SessionId::initial(),
+        BranchId::initial(),
+        EvalLanguage::Python
+    ));
+}
+
+#[tokio::test]
+async fn eval_tool_executes_persistent_python_kernel_through_sdk_trait() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !python_confined_available(&config) {
+        return;
+    }
+    let tool = EvalTool::new(config).unwrap();
+
+    let ctx = |id| ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("test")),
+        progress: ProgressReporter::noop(LogicalCallId::new(id)),
+        cancel: CancelSignal::never(),
+        earlier_settled: EarlierSettled::default(),
+    };
+
+    let first = tool
+        .execute(
+            ToolInvocation {
+                logical_call_id: LogicalCallId::new(1),
+                tool_id: EVAL_TOOL_ID.to_owned(),
+                arguments_json: json!({
+                    "language": "py",
+                    "code": "items = [1, 2, 3]\nsum(items)"
+                }),
+                session_id: SessionId::new(9),
+                branch_id: BranchId::new(1),
+                turn_id: TurnId::initial(),
+                binding: None,
+                granted_capabilities: Vec::new(),
+            },
+            ctx(1),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_error, "{first:?}");
+    assert_eq!(first.details_json["result"], json!(6));
+
+    let second = tool
+        .execute(
+            ToolInvocation {
+                logical_call_id: LogicalCallId::new(2),
+                tool_id: EVAL_TOOL_ID.to_owned(),
+                arguments_json: json!({
+                    "language": "python",
+                    "code": "items.append(4)\nsum(items)"
+                }),
+                session_id: SessionId::new(9),
+                branch_id: BranchId::new(1),
+                turn_id: TurnId::initial(),
+                binding: None,
+                granted_capabilities: Vec::new(),
+            },
+            ctx(2),
+        )
+        .await
+        .unwrap();
+    assert!(!second.is_error, "{second:?}");
+    assert_eq!(second.details_json["result"], json!(10));
+
+    tool.manager().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn javascript_kernel_persists_state_and_prelude_when_node_is_available() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(workspace.path().join("pkg.json"), r#"{"v":42}"#).unwrap();
+    let config = EvalConfig::new(workspace.path());
+    if !javascript_confined_available(&config) {
+        return;
+    }
+
+    let manager = EvalKernelManager::new(config).unwrap();
+    let first = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::JavaScript,
+                "var base = oms_json('pkg.json').v; console.log('loaded'); base",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_error(), "{first:?}");
+    assert_eq!(first.stdout, "loaded\n");
+    assert_eq!(first.result, Some(json!(42)));
+
+    let second = manager
+        .execute(
+            EvalRequest::new(
+                SessionId::initial(),
+                BranchId::initial(),
+                EvalLanguage::JavaScript,
+                "base + 8",
+            ),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert!(!second.is_error(), "{second:?}");
+    assert_eq!(second.result, Some(json!(50)));
+
+    manager.shutdown_all().await;
+}
