@@ -415,7 +415,12 @@ mod tests {
     fn macos_discovery_skips_xcselect_shim_and_picks_highest_python3_framework_binary() {
         let root = tempfile::tempdir().unwrap();
         let fake_usr_bin = root.path().join("usr").join("bin");
-        let shim = fake_usr_bin.join("python3");
+        let python_bin_name = if cfg!(windows) {
+            "python3.exe"
+        } else {
+            "python3"
+        };
+        let shim = fake_usr_bin.join(python_bin_name);
         create_fake_executable(&shim);
         let canonical_shim = canonicalize(&shim).unwrap();
 
@@ -436,32 +441,74 @@ mod tests {
         create_fake_executable(&py39_app);
         create_fake_executable(&py312_app);
 
+        let skipped_count = std::cell::Cell::new(0usize);
         let resolved = resolve_interpreter_in_dirs(
             std::slice::from_ref(&fake_usr_bin),
             &[],
             &[fw_dir],
-            |path| path == canonical_shim,
+            |path| {
+                if path == canonical_shim {
+                    skipped_count.set(skipped_count.get().saturating_add(1));
+                    true
+                } else {
+                    false
+                }
+            },
             EvalLanguage::Python,
         )
         .unwrap();
+        assert_eq!(
+            skipped_count.get(),
+            1,
+            "xcselect shim in trusted_dirs must be inspected and skipped"
+        );
         assert_eq!(resolved, canonicalize(&py312_app).unwrap());
 
-        // When only the xcselect shim exists and no real framework or PATH Python is present,
-        // discovery must fail closed instead of returning the unusable shim.
-        let shim_only = resolve_interpreter_in_dirs(
-            &[fake_usr_bin],
-            &[],
-            &[],
-            |path| path == canonical_shim,
-            EvalLanguage::Python,
-        );
-        assert!(matches!(
-            shim_only,
-            Err(EvalError::InterpreterUnavailable {
-                language: EvalLanguage::Python,
-                ..
-            })
-        ));
+        // When only the xcselect shim exists in trusted or fallback dirs and no real framework or
+        // PATH Python is present, discovery must fail closed with an explicit xcselect reason.
+        for (trusted, fallback) in [
+            (std::slice::from_ref(&fake_usr_bin), &[][..]),
+            (&[][..], std::slice::from_ref(&fake_usr_bin)),
+        ] {
+            skipped_count.set(0);
+            let shim_only = resolve_interpreter_in_dirs(
+                trusted,
+                fallback,
+                &[],
+                |path| {
+                    if path == canonical_shim {
+                        skipped_count.set(skipped_count.get().saturating_add(1));
+                        true
+                    } else {
+                        false
+                    }
+                },
+                EvalLanguage::Python,
+            );
+            assert_eq!(
+                skipped_count.get(),
+                1,
+                "xcselect shim must be matched and skipped before failing closed"
+            );
+            match shim_only {
+                Err(EvalError::InterpreterUnavailable {
+                    language: EvalLanguage::Python,
+                    reason,
+                }) => {
+                    assert!(
+                        reason.contains("xcselect"),
+                        "expected fail-closed xcselect reason, got: {reason}"
+                    );
+                    assert!(
+                        reason.contains("posix_spawn"),
+                        "expected fail-closed posix_spawn explanation, got: {reason}"
+                    );
+                }
+                other => {
+                    panic!("expected InterpreterUnavailable xcselect error, got: {other:?}");
+                }
+            }
+        }
     }
 
     #[test]

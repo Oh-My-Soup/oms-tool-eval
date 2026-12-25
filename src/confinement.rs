@@ -290,7 +290,7 @@ impl ProtectedRoots {
         cache_dir: Option<&Path>,
     ) -> Self {
         let canonical_home =
-            home.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+            home.map(|dir| canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
         let mut protected_ancestors = Vec::new();
         let mut forbidden_subtrees = Vec::new();
 
@@ -330,9 +330,15 @@ impl ProtectedRoots {
 
         if let Some(dir) = data_dir {
             push_path_and_canonical(&mut forbidden_subtrees, &dir.join("oms"));
+            if let Ok(real_dir) = canonicalize(dir) {
+                push_path_and_canonical(&mut forbidden_subtrees, &real_dir.join("oms"));
+            }
         }
         if let Some(dir) = config_dir {
             push_path_and_canonical(&mut forbidden_subtrees, &dir.join("oms"));
+            if let Ok(real_dir) = canonicalize(dir) {
+                push_path_and_canonical(&mut forbidden_subtrees, &real_dir.join("oms"));
+            }
         }
 
         if let Some(ref resolved_home) = canonical_home {
@@ -387,7 +393,7 @@ fn push_path_and_canonical(target: &mut Vec<PathBuf>, path: &Path) {
     if !target.iter().any(|existing| existing == path) {
         target.push(path.to_path_buf());
     }
-    if let Ok(real) = fs::canonicalize(path) {
+    if let Ok(real) = canonicalize(path) {
         if !target.iter().any(|existing| existing == &real) {
             target.push(real);
         }
@@ -419,7 +425,7 @@ fn interpreter_runtime_paths_with_roots(
         ] {
             let path = Path::new(dir);
             if path.exists() {
-                if let Ok(real) = fs::canonicalize(path) {
+                if let Ok(real) = canonicalize(path) {
                     read_only.insert(real);
                 }
             }
@@ -437,7 +443,7 @@ fn interpreter_runtime_paths_with_roots(
         ] {
             let path = Path::new(dir);
             if path.exists() {
-                if let Ok(real) = fs::canonicalize(path) {
+                if let Ok(real) = canonicalize(path) {
                     read_only.insert(real);
                 }
             }
@@ -453,7 +459,7 @@ fn interpreter_runtime_paths_with_roots(
         ] {
             let path = Path::new(dir);
             if path.exists() {
-                if let Ok(real) = fs::canonicalize(path) {
+                if let Ok(real) = canonicalize(path) {
                     executable.insert(real);
                 }
             }
@@ -466,12 +472,12 @@ fn interpreter_runtime_paths_with_roots(
     // directories (including OMS's Host Grant Store), and user credential directories.
     if let Some(bin_dir) = interpreter.parent() {
         if let Some(prefix) = bin_dir.parent() {
-            if let Ok(real_prefix) = fs::canonicalize(prefix) {
+            if let Ok(real_prefix) = canonicalize(prefix) {
                 if is_safe_runtime_prefix(&real_prefix, protected) {
                     for sub in ["lib", "lib64", "Frameworks"] {
                         let candidate = real_prefix.join(sub);
                         if candidate.is_dir() {
-                            if let Ok(real) = fs::canonicalize(&candidate) {
+                            if let Ok(real) = canonicalize(&candidate) {
                                 if is_safe_runtime_prefix(&real, protected) {
                                     executable.insert(real);
                                 }
@@ -488,7 +494,7 @@ fn interpreter_runtime_paths_with_roots(
                     for sub in ro_subdirs {
                         let candidate = real_prefix.join(sub);
                         if candidate.exists() {
-                            if let Ok(real) = fs::canonicalize(&candidate) {
+                            if let Ok(real) = canonicalize(&candidate) {
                                 if is_safe_runtime_prefix(&real, protected) {
                                     read_only.insert(real);
                                 }
@@ -505,10 +511,11 @@ fn interpreter_runtime_paths_with_roots(
         if ancestor
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("framework"))
-            && is_safe_runtime_prefix(ancestor, protected)
         {
-            if let Ok(real) = fs::canonicalize(ancestor) {
-                executable.insert(real);
+            if let Ok(real) = canonicalize(ancestor) {
+                if is_safe_runtime_prefix(&real, protected) {
+                    executable.insert(real);
+                }
             }
         }
     }
@@ -520,7 +527,7 @@ fn interpreter_runtime_paths_with_roots(
 }
 
 fn is_safe_runtime_prefix(candidate: &Path, protected: &ProtectedRoots) -> bool {
-    let Ok(real) = fs::canonicalize(candidate) else {
+    let Ok(real) = canonicalize(candidate) else {
         return false;
     };
     if real.parent().is_none() {
@@ -618,7 +625,7 @@ mod tests {
         );
 
         let (read_only, executable) = interpreter_runtime_paths_with_roots(&fake_py, &protected);
-        let canonical_home = fs::canonicalize(home_dir.path()).unwrap_or_default();
+        let canonical_home = canonicalize(home_dir.path()).unwrap_or_default();
         let canonical_local = canonical_home.join(".local");
         let canonical_share = canonical_local.join("share");
         let canonical_lib = canonical_local.join("lib");
@@ -658,14 +665,89 @@ mod tests {
             ProtectedRoots::build(Some(home_dir.path()), Some(&data_dir), None, None, None);
 
         let (read_only, executable) = interpreter_runtime_paths_with_roots(&fake_py, &protected);
-        let canonical_lib = fs::canonicalize(&venv_lib).unwrap_or_default();
-        let canonical_share = fs::canonicalize(&venv_share).unwrap_or_default();
-        let canonical_inc = fs::canonicalize(&venv_inc).unwrap_or_default();
+        let canonical_lib = canonicalize(&venv_lib).unwrap_or_default();
+        let canonical_share = canonicalize(&venv_share).unwrap_or_default();
+        let canonical_inc = canonicalize(&venv_inc).unwrap_or_default();
 
         assert!(executable.contains(&canonical_lib));
         assert!(read_only.contains(&canonical_inc));
         assert!(!read_only.contains(&canonical_share));
         assert!(!executable.contains(&canonical_share));
+    }
+
+    #[test]
+    fn interpreter_runtime_paths_normalizes_framework_and_prefix_with_platform_canonicalize() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let external_root = tempfile::tempdir().unwrap();
+
+        let data_dir = fake_home.path().join(".local").join("share");
+        let config_dir = fake_home.path().join(".config");
+        let protected = ProtectedRoots::build(
+            Some(fake_home.path()),
+            Some(&data_dir),
+            Some(&config_dir),
+            None,
+            None,
+        );
+
+        // Framework bundle outside protected roots must be granted using `oms_platform_user::canonicalize`.
+        let fw_root = external_root
+            .path()
+            .join("Frameworks")
+            .join("Python.framework");
+        let fw_bin = fw_root
+            .join("Versions")
+            .join("3.12")
+            .join("Resources")
+            .join("Python.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Python");
+        fs::create_dir_all(fw_bin.parent().unwrap()).unwrap();
+        fs::write(&fw_bin, "#!/bin/sh\n").unwrap();
+
+        let (fw_ro, fw_exec) = interpreter_runtime_paths_with_roots(&fw_bin, &protected);
+        let canonical_fw = canonicalize(&fw_root).unwrap();
+        assert!(
+            fw_exec.contains(&canonical_fw),
+            "framework bundle must match oms_platform_user::canonicalize representation"
+        );
+        for granted in fw_ro.iter().chain(fw_exec.iter()) {
+            assert_eq!(granted, &canonicalize(granted).unwrap());
+        }
+
+        // Non-home runtime prefix must grant `lib` (exec) and `share` (ro) normalized via `canonicalize`.
+        let opt_prefix = external_root.path().join("opt-python");
+        let opt_bin = opt_prefix.join("bin");
+        let opt_lib = opt_prefix.join("lib");
+        let opt_share = opt_prefix.join("share");
+        fs::create_dir_all(&opt_bin).unwrap();
+        fs::create_dir_all(&opt_lib).unwrap();
+        fs::create_dir_all(&opt_share).unwrap();
+        let opt_py = opt_bin.join("python3");
+        fs::write(&opt_py, "#!/bin/sh\n").unwrap();
+
+        let (opt_ro, opt_exec) = interpreter_runtime_paths_with_roots(&opt_py, &protected);
+        assert!(opt_exec.contains(&canonicalize(&opt_lib).unwrap()));
+        assert!(opt_ro.contains(&canonicalize(&opt_share).unwrap()));
+
+        // A `.framework` inside OMS's forbidden data subtree must never be granted.
+        let forbidden_fw = data_dir.join("oms").join("Evil.framework");
+        let forbidden_bin = forbidden_fw
+            .join("Versions")
+            .join("3.12")
+            .join("Resources")
+            .join("Python.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Python");
+        fs::create_dir_all(forbidden_bin.parent().unwrap()).unwrap();
+        fs::write(&forbidden_bin, "#!/bin/sh\n").unwrap();
+
+        let (forb_ro, forb_exec) = interpreter_runtime_paths_with_roots(&forbidden_bin, &protected);
+        let canonical_forbidden_fw = canonicalize(&forbidden_fw).unwrap();
+        assert!(!forb_exec.contains(&canonical_forbidden_fw));
+        assert!(!forb_ro.contains(&canonical_forbidden_fw));
     }
 
     #[cfg(unix)]

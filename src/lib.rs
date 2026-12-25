@@ -1,5 +1,5 @@
 //! `oms-tool-eval` — Confined stateful Python/JavaScript `eval` kernels and always-available
-//! pure-Rust sandboxed expression evaluator for OMS (`P1-23`, RFC-0001 §4.3, §4.4 Slot 3, R19).
+//! pure-Rust sandboxed expression evaluator for OMS (RFC-0001 §4.3, §4.4 Slot 3, R19).
 //!
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]` (`CS-15`, `CS-64`).

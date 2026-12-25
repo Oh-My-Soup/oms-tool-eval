@@ -126,11 +126,11 @@ async fn string_transforms_json_roundtrip_and_pipeline_chaining() {
 
     let code = r#"
         let raw = "  Hello, OMS World!  ";
-        let cleaned = raw |> trim() |> lower() |> replace("oms", "wave2");
+        let cleaned = raw |> trim() |> lower() |> replace("oms", "sandbox");
         let parsed = json_parse('{"items":[{"name":"alpha","score":10},{"name":"beta","score":25}]}');
         let names = parsed.items |> pluck("name") |> join(" | ");
         let total = parsed.items |> pluck("score") |> sum();
-        {"cleaned": cleaned, "names": names, "total": total, "has_wave": contains(cleaned, "wave2")}
+        {"cleaned": cleaned, "names": names, "total": total, "has_sandbox": contains(cleaned, "sandbox")}
     "#;
 
     let outcome = manager
@@ -150,10 +150,10 @@ async fn string_transforms_json_roundtrip_and_pipeline_chaining() {
     assert_eq!(
         outcome.result,
         Some(json!({
-            "cleaned": "hello, wave2 world!",
+            "cleaned": "hello, sandbox world!",
             "names": "alpha | beta",
             "total": 35,
-            "has_wave": true,
+            "has_sandbox": true,
         }))
     );
 }

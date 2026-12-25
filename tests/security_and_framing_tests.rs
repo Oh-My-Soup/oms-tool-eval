@@ -462,10 +462,11 @@ fn resolve_interpreter_unwraps_macos_framework_and_clt_launchers_to_python_app_b
     // `CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/...`.
     let clt_root = root.path().join("CommandLineTools");
     let clt_launcher = clt_root.join("usr").join("bin").join("python3");
-    let clt_app = clt_root
+    let clt_fw_root = clt_root
         .join("Library")
         .join("Frameworks")
-        .join("Python3.framework")
+        .join("Python3.framework");
+    let clt_app = clt_fw_root
         .join("Versions")
         .join("3.9")
         .join("Resources")
@@ -482,4 +483,19 @@ fn resolve_interpreter_unwraps_macos_framework_and_clt_launchers_to_python_app_b
     )
     .unwrap();
     assert_eq!(resolved_clt, canonicalize(&clt_app).unwrap());
+
+    let clt_policy = build_confinement_policy(
+        &EvalConfig::new(workspace.path()),
+        EvalLanguage::Python,
+        &resolved_clt,
+        workspace.path(),
+        runner_dir.path(),
+        temp_dir.path(),
+        &[],
+    );
+    let canonical_clt_fw = canonicalize(&clt_fw_root).unwrap();
+    assert!(
+        clt_policy.executable_paths.contains(&canonical_clt_fw),
+        "enclosing CommandLineTools Python3.framework must be granted in executable_paths"
+    );
 }
