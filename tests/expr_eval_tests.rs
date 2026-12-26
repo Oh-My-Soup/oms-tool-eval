@@ -567,6 +567,34 @@ async fn eval_tool_descriptor_capabilities_footprint_and_expr_execution() {
     assert_eq!(output.details_json["language"], json!("expr"));
 }
 
+/// Hosts register the workspace as `workspace` and grant a call its capabilities under that name.
+#[tokio::test]
+async fn eval_runs_in_a_host_that_names_the_root_workspace() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(workspace.path().join("note.txt"), "hello").unwrap();
+    let tool = EvalTool::new(EvalConfig::new(workspace.path())).unwrap();
+    let args = json!({"language": "expr", "code": "oms_read('note.txt')"});
+    let granted_as = |root: &str| {
+        let mut capabilities = tool.invocation_capabilities(&args).unwrap();
+        for capability in &mut capabilities {
+            if let CapabilitySpec::FsRead { root_handle, .. } = capability {
+                *root_handle = ResourceHandleId::new(root).unwrap();
+            }
+        }
+        make_invocation(1, 1, 1, args.clone(), capabilities)
+    };
+
+    let output = tool
+        .execute(granted_as("workspace"), make_tool_ctx(1))
+        .await
+        .unwrap();
+    assert!(!output.is_error);
+    assert_eq!(output.details_json["result"], json!("hello"));
+
+    let other_root = tool.execute(granted_as("scratch"), make_tool_ctx(1)).await;
+    assert!(matches!(other_root, Err(SdkError::CapabilityDenied(_))));
+}
+
 #[tokio::test]
 async fn eval_tool_rejects_missing_capability_grants_and_unknown_fields() {
     let workspace = tempfile::tempdir().unwrap();
