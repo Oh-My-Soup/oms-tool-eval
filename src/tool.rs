@@ -26,6 +26,10 @@ pub const EVAL_TOOL_ID: &str = "eval";
 /// Logical capability handle for the workspace root filesystem.
 pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
 
+/// Handle under which hosts register the workspace. They rename [`WORKSPACE_ROOT_HANDLE`] to it in
+/// the capabilities that they grant.
+const HOST_WORKSPACE_HANDLE: &str = "workspace";
+
 /// Logical capability program handle for the confined Python interpreter.
 pub const EVAL_PYTHON_PROGRAM_HANDLE: &str = "eval-python";
 
@@ -208,7 +212,7 @@ fn capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec) -> bo
                 constraints: r_constraints,
             },
         ) => {
-            if g_root != r_root {
+            if !root_covers(g_root, r_root) {
                 return false;
             }
             if !subpath_covers(
@@ -258,7 +262,7 @@ fn capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec) -> bo
                 max_write_bytes: r_max,
             },
         ) => {
-            if g_root != r_root {
+            if !root_covers(g_root, r_root) {
                 return false;
             }
             if !subpath_covers(g_sub.as_ref(), r_sub.as_ref(), true) {
@@ -274,6 +278,12 @@ fn capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec) -> bo
         }
         _ => false,
     }
+}
+
+fn root_covers(granted: &ResourceHandleId, requested: &ResourceHandleId) -> bool {
+    granted == requested
+        || (requested.as_str() == WORKSPACE_ROOT_HANDLE
+            && granted.as_str() == HOST_WORKSPACE_HANDLE)
 }
 
 fn subpath_covers(
